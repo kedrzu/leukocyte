@@ -1,18 +1,19 @@
 # Architecture
 
 leukocyte is a macOS daemon (a LaunchAgent, Rust, Apple Silicon first) that scans the user's own
-processes every 5 s, tracks which agent started what, evaluates per-repo Luau rules and kills stale
+processes every 5 s, tracks which agent started what, evaluates Luau rules and kills stale
 agent-spawned dev processes (orphaned test runners, `nx` trees, headless browsers). It ships no
-built-in kill rules: each registered repo owns `.leukocyte/rules.lua`, and the user has a personal
-`~/.config/leukocyte/rules.lua`. Precision over recall: unknown protects, and a protect verdict
-outranks a kill. Design: `docs/decisions/`.
+built-in kill rules and knows nothing about repos or git: the config lists rules files (a repo
+commits its own, `.leukocyte/rules.lua`), each judges every process and scopes itself by `p.cwd`,
+and a file's sibling `.json` is its per-machine data, the Lua global `data`. Precision over recall:
+unknown protects, and a protect verdict outranks a kill. Design: `docs/decisions/`.
 
 One binary crate (daemon and CLI). Planned modules, added task by task under `src/`:
 
 - `platform` the only macOS code: snapshot, lazy argv/cwd/env/sockets, signals, native
   notifications (`UNUserNotificationCenter`, only from `Leukocyte.app`), launchd.
-- `facts` `ProcKey { pid, start }`, the process table, idle, origin, repo attribution.
-- `rules` Luau sandbox, schema, `judge`.
+- `facts` `ProcKey { pid, start }`, the process table, idle, origin.
+- `rules` Luau sandbox, schema, `judge`, the data file.
 - `engine` prefilter, `when`/`idle`, `judge`, merge, quarantine, fuse, actions.
 - `kill` subtree termination with identity re-check.
 - `daemon` the 5 s loop, reload, unix socket, JSONL action log, and following its own executable

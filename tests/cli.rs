@@ -18,7 +18,7 @@ mod support {
 
     const BIN: &str = env!("CARGO_BIN_EXE_leukocyte");
 
-    /// A `LEUKOCYTE_HOME`, and a git repo next to it.
+    /// A `LEUKOCYTE_HOME`, and directories next to it.
     pub struct Home {
         pub tmp: TempDir,
     }
@@ -62,11 +62,11 @@ mod support {
             }
         }
 
-        /// A directory with a `.git` directory, named `name`.
-        pub fn repo(&self, name: &str) -> PathBuf {
-            let repo = self.root().join(name);
-            fs::create_dir_all(repo.join(".git")).unwrap();
-            repo
+        /// A directory named `name`.
+        pub fn dir(&self, name: &str) -> PathBuf {
+            let dir = self.root().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            dir
         }
 
         pub fn action_log(&self) -> String {
@@ -150,6 +150,15 @@ mod support {
         )
     }
 
+    /// Like [`rules`], the rule named by `data.name`.
+    pub fn rules_named_by_data(marker: &str) -> String {
+        format!(
+            r#"return {{ api = 1, rules = {{
+                {{ name = data.name, match = "{marker}", when = "always", quarantine = "0s" }},
+            }} }}"#
+        )
+    }
+
     pub fn marker(test: &str) -> String {
         format!("lk-cli-{test}-{}", std::process::id())
     }
@@ -171,56 +180,98 @@ fn version_and_help() {
 }
 
 #[test]
-fn add_registers_a_repo_and_status_shows_it() {
+fn add_registers_a_rules_file_and_status_shows_it() {
     let home = Home::new();
-    let repo = home.repo("repo");
+    let repo = home.dir("repo");
     fs::create_dir_all(repo.join(".leukocyte")).unwrap();
+    let file = repo.join(".leukocyte/rules.lua");
     fs::write(
-        repo.join(".leukocyte/rules.lua"),
+        &file,
         rules("r", "never-matches-anything", "enforce = false"),
     )
     .unwrap();
+    let file_arg = file.to_str().unwrap();
     let _daemon = home.start_daemon();
 
-    let added = home.run(&["add", repo.to_str().unwrap()]);
+    let added = home.run(&["add", file_arg]);
     assert!(added.ok, "{}", added.err);
     assert!(added.out.contains("1 rules load"), "{}", added.out);
-    let again = home.run(&["add", repo.to_str().unwrap()]);
+    let again = home.run(&["add", file_arg]);
     assert!(again.ok && again.out.contains("already registered"));
 
-    wait_for("the daemon to load the repo's rules", || {
+    wait_for("the daemon to load the rules", || {
         home.run(&["status"]).out.contains("1 rule loaded")
     });
     let status = home.run(&["status"]);
     assert!(status.out.contains("mode: observe"), "{}", status.out);
-    assert!(status.out.contains(&repo.display().to_string()));
-    assert!(status.out.contains("personal: no rules file"));
+    assert!(
+        status
+            .out
+            .contains(&format!("{}: 1 rule loaded", file.display()))
+    );
 
-    let removed = home.run(&["remove", repo.to_str().unwrap()]);
+    fs::write(repo.join(".leukocyte/rules.json"), r#"{ "roots": [] }"#).unwrap();
+    wait_for("the daemon to load the data file", || {
+        home.run(&["status"])
+            .out
+            .contains("1 rule loaded, with data")
+    });
+
+    let removed = home.run(&["remove", file_arg]);
     assert!(removed.ok, "{}", removed.err);
-    assert!(!home.run(&["remove", repo.to_str().unwrap()]).ok);
-    wait_for("the daemon to drop the repo", || {
-        home.run(&["status"]).out.contains("repos:    none")
+    assert!(!home.run(&["remove", file_arg]).ok);
+    wait_for("the daemon to drop the file", || {
+        home.run(&["status"]).out.contains("rules:    none")
     });
 }
 
 #[test]
-fn add_refuses_a_non_repo_and_warns_about_broken_rules() {
+fn add_refuses_a_directory_or_a_missing_file_and_warns_about_broken_rules() {
     let home = Home::new();
-    let plain = home.root().join("plain");
-    fs::create_dir_all(&plain).unwrap();
-    let refused = home.run(&["add", plain.to_str().unwrap()]);
+    let repo = home.dir("repo");
+    let refused = home.run(&["add", repo.to_str().unwrap()]);
     assert!(!refused.ok);
-    assert!(refused.err.contains("has no .git"));
-    assert!(!home.run(&["add", "/no/such/dir"]).ok);
+    assert!(refused.err.contains("is a directory"), "{}", refused.err);
+    assert!(
+        refused.err.contains(".leukocyte/rules.lua"),
+        "{}",
+        refused.err
+    );
+    assert!(!home.run(&["add", "/no/such/rules.lua"]).ok);
 
-    let repo = home.repo("broken");
-    fs::create_dir_all(repo.join(".leukocyte")).unwrap();
-    fs::write(repo.join(".leukocyte/rules.lua"), "return {").unwrap();
-    let added = home.run(&["add", repo.to_str().unwrap()]);
+    let broken = repo.join("broken.lua");
+    fs::write(&broken, "return {").unwrap();
+    let added = home.run(&["add", broken.to_str().unwrap()]);
     assert!(added.ok, "a broken rules file still registers");
     assert!(added.err.contains("WARNING"), "{}", added.err);
     assert!(added.out.contains("registered"));
+
+    let bad_data = repo.join("bad-data.lua");
+    fs::write(&bad_data, rules("r", "never-matches-anything", "")).unwrap();
+    fs::write(repo.join("bad-data.json"), "{").unwrap();
+    let added = home.run(&["add", bad_data.to_str().unwrap()]);
+    assert!(
+        added.ok && added.err.contains("invalid JSON"),
+        "{}",
+        added.err
+    );
+}
+
+#[test]
+fn a_config_with_the_old_repos_key_is_refused_with_the_way_forward() {
+    let home = Home::new();
+    let config = home.tmp.path().join("home/config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), "repos = [\"/a\"]\n").unwrap();
+    let file = home.dir("repo").join("rules.lua");
+    fs::write(&file, rules("r", "never-matches-anything", "")).unwrap();
+    let added = home.run(&["add", file.to_str().unwrap()]);
+    assert!(!added.ok);
+    assert!(
+        added.err.contains("leukocyte add <path/to/rules.lua>"),
+        "{}",
+        added.err
+    );
 }
 
 #[test]
@@ -235,14 +286,15 @@ fn status_without_a_daemon_says_how_to_start_one() {
 #[test]
 fn check_with_an_adhoc_file_explains_without_registering_it() {
     let home = Home::new();
-    let repo = home.repo("repo");
+    let dir = home.dir("anywhere");
     let needle = marker("adhoc");
-    let process = Spawned::new(&needle, &repo);
-    assert!(home.run(&["add", repo.to_str().unwrap()]).ok);
+    let process = Spawned::new(&needle, &dir);
     let _daemon = home.start_daemon();
 
-    let adhoc = repo.join("try.lua");
-    fs::write(&adhoc, rules("try-it", &needle, "")).unwrap();
+    // The rule's name comes from the sibling data file.
+    let adhoc = dir.join("try.lua");
+    fs::write(&adhoc, rules_named_by_data(&needle)).unwrap();
+    fs::write(dir.join("try.json"), r#"{ "name": "try-it" }"#).unwrap();
     wait_for("the process to be judged", || {
         home.run(&["check", adhoc.to_str().unwrap()])
             .out
@@ -261,20 +313,14 @@ fn check_with_an_adhoc_file_explains_without_registering_it() {
             .contains("no process matches a rule")
     );
 
-    // A file in a repo that is not registered is refused, with the way to register it.
-    let other = home.repo("other");
-    let stray = other.join("try.lua");
-    fs::write(&stray, rules("x", &needle, "")).unwrap();
-    let refused = home.run(&["check", stray.to_str().unwrap()]);
-    assert!(!refused.ok);
-    assert!(refused.err.contains("leukocyte add"), "{}", refused.err);
-
-    // A file outside any repo, and a broken one.
-    let outside = std::env::temp_dir().join(format!("lk-cli-outside-{}.lua", std::process::id()));
-    fs::write(&outside, "return {}").unwrap();
-    let not_in_repo = home.run(&["check", outside.to_str().unwrap()]);
-    let _ = fs::remove_file(&outside);
-    assert!(!not_in_repo.ok && not_in_repo.err.contains("not inside a git repo"));
+    // Broken data, and a broken file.
+    fs::write(dir.join("try.json"), "{").unwrap();
+    let bad_data = home.run(&["check", adhoc.to_str().unwrap()]);
+    assert!(
+        !bad_data.ok && bad_data.err.contains("invalid JSON"),
+        "{}",
+        bad_data.err
+    );
     fs::write(&adhoc, "return {").unwrap();
     let broken = home.run(&["check", adhoc.to_str().unwrap()]);
     assert!(
@@ -290,16 +336,12 @@ fn check_with_an_adhoc_file_explains_without_registering_it() {
 #[test]
 fn check_never_kills_even_in_enforce_mode() {
     let home = Home::new();
-    let repo = home.repo("repo");
+    let repo = home.dir("repo");
     let needle = marker("protect");
-    fs::create_dir_all(repo.join(".leukocyte")).unwrap();
-    fs::write(
-        repo.join(".leukocyte/rules.lua"),
-        rules("registered", &needle, "enforce = false"),
-    )
-    .unwrap();
+    let registered = repo.join("rules.lua");
+    fs::write(&registered, rules("registered", &needle, "enforce = false")).unwrap();
     let mut process = Spawned::new(&needle, &repo);
-    assert!(home.run(&["add", repo.to_str().unwrap()]).ok);
+    assert!(home.run(&["add", registered.to_str().unwrap()]).ok);
     assert!(home.run(&["mode", "enforce"]).ok);
     let _daemon = home.start_daemon();
     assert!(
@@ -374,8 +416,9 @@ fn log_prints_events_one_per_line() {
     let empty = home.run(&["log"]);
     assert!(empty.ok && empty.out.contains("no actions logged yet"));
 
-    let repo = home.repo("repo");
-    assert!(home.run(&["add", repo.to_str().unwrap()]).ok);
+    let file = home.dir("repo").join("rules.lua");
+    fs::write(&file, rules("r", "never-matches-anything", "")).unwrap();
+    assert!(home.run(&["add", file.to_str().unwrap()]).ok);
     let _daemon = home.start_daemon();
     wait_for("the log to hold an event", || !home.action_log().is_empty());
     let log = home.run(&["log"]);

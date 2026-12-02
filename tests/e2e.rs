@@ -1,5 +1,5 @@
 //! End to end: the real binary as a daemon under a temp `LEUKOCYTE_HOME`, in enforce mode, with
-//! a registered repo whose enforcing rule matches a marker unique to this run. Only processes
+//! a registered rules file whose enforcing rule matches a marker unique to this run. Only processes
 //! this test spawns carry the marker, so the daemon can match nothing else; each spawned tree
 //! runs in its own process group, killed whole when its guard drops, even on failure.
 //!
@@ -191,7 +191,7 @@ use support::*;
 fn the_example_rules_load() {
     for (file, rules) in [
         ("examples/repo-rules.lua", 3),
-        ("examples/personal-rules.lua", 2),
+        ("examples/global-rules.lua", 2),
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
         let set = RuleSet::load_file(&path).unwrap_or_else(|e| panic!("{e}"));
@@ -199,7 +199,7 @@ fn the_example_rules_load() {
     }
 }
 
-/// The path that matters: an enforcing rule of a registered repo leaves an orphaned matching
+/// The path that matters: an enforcing rule of a registered rules file leaves an orphaned matching
 /// tree alone while the agent that started it lives, and kills the whole tree once the agent
 /// is dead and the quarantine is over.
 #[test]
@@ -210,11 +210,11 @@ fn an_abandoned_tree_is_killed_only_after_its_agent_dies() {
 
     let home = Home::new();
     let repo = home.root().join("repo");
-    fs::create_dir_all(repo.join(".git")).unwrap();
     fs::create_dir_all(repo.join(".leukocyte")).unwrap();
     let marker = marker();
+    let rules = repo.join(".leukocyte/rules.lua");
     fs::write(
-        repo.join(".leukocyte/rules.lua"),
+        &rules,
         format!(
             r#"return {{ api = 1, rules = {{
                 {{ name = "{RULE}", match = "{marker}", when = "abandoned",
@@ -223,7 +223,7 @@ fn an_abandoned_tree_is_killed_only_after_its_agent_dies() {
         ),
     )
     .unwrap();
-    home.run(&["add", repo.to_str().unwrap()]);
+    home.run(&["add", rules.to_str().unwrap()]);
     home.run(&["mode", "enforce"]);
     let _daemon = home.start_daemon();
     let status = home.run(&["status"]);

@@ -34,6 +34,13 @@ pub enum Matcher {
     Regex(Regex),
 }
 
+impl Rule {
+    /// Whether the rule has a `judge`.
+    pub fn has_judge(&self) -> bool {
+        self.judge.is_some()
+    }
+}
+
 /// The shortest `match` (and `re` pattern) accepted: a shorter one selects too much.
 pub const MIN_MATCH_CHARS: usize = 4;
 

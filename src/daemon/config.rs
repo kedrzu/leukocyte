@@ -28,7 +28,7 @@ pub struct Paths {
     pub data: PathBuf,
     /// The action log and the daemon's own log.
     pub logs: PathBuf,
-    /// `config.toml` and the personal rules.
+    /// `config.toml`.
     pub config: PathBuf,
     /// Set by [`HOME_ENV`]: the paths are a test's, not the installed daemon's.
     pub isolated: bool,
@@ -74,10 +74,6 @@ impl Paths {
 
     pub fn config_file(&self) -> PathBuf {
         self.config.join("config.toml")
-    }
-
-    pub fn personal_rules(&self) -> PathBuf {
-        self.config.join("rules.lua")
     }
 
     pub fn action_log(&self) -> PathBuf {
@@ -132,25 +128,38 @@ impl From<ConfigMode> for Mode {
 pub struct Config {
     #[serde(default)]
     pub mode: ConfigMode,
-    /// Absolute paths of the registered repos.
+    /// Absolute paths of the registered rules files. Each judges every process; its data file
+    /// is its sibling `.json`.
     #[serde(default)]
-    pub repos: Vec<PathBuf>,
+    pub rules: Vec<PathBuf>,
 }
+
+/// Why a config with the `repos` key of leukocyte before 0.4 is rejected.
+pub const REPOS_REMOVED: &str = "\"repos\" is no longer supported: leukocyte registers rules \
+     files, not repos. Delete the \"repos\" line and register each rules file with \
+     `leukocyte add <path/to/rules.lua>` (e.g. <repo>/.leukocyte/rules.lua)";
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let config: Self = toml::from_str(text).map_err(|e| e.to_string())?;
-        if let Some(relative) = config.repos.iter().find(|r| !r.is_absolute()) {
+        let config: Self = toml::from_str(text).map_err(|e| {
+            let old = toml::from_str::<toml::Table>(text).is_ok_and(|t| t.contains_key("repos"));
+            if old {
+                REPOS_REMOVED.to_owned()
+            } else {
+                e.to_string()
+            }
+        })?;
+        if let Some(relative) = config.rules.iter().find(|r| !r.is_absolute()) {
             return Err(format!(
-                "repos: \"{}\" is not an absolute path",
+                "rules: \"{}\" is not an absolute path",
                 relative.display()
             ));
         }
         Ok(config)
     }
 
-    /// Creates `path` with the default config (`mode = "observe"`, no repos) when it does not
-    /// exist. Never overwrites a file.
+    /// Creates `path` with the default config (`mode = "observe"`, no rules files) when it does
+    /// not exist. Never overwrites a file.
     pub fn create_default(path: &Path) -> io::Result<()> {
         match fs::OpenOptions::new()
             .write(true)
@@ -194,13 +203,20 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_unknown_keys_and_relative_repos() {
+    fn config_rejects_unknown_keys_and_relative_rules_files() {
         assert!(Config::parse("mod = \"enforce\"").is_err());
         assert!(Config::parse("mode = \"kill\"").is_err());
-        assert!(Config::parse("repos = [\"rel/path\"]").is_err());
-        let ok = Config::parse("mode = \"enforce\"\nrepos = [\"/a/b\"]").unwrap();
+        assert!(Config::parse("rules = [\"rel/rules.lua\"]").is_err());
+        let ok = Config::parse("mode = \"enforce\"\nrules = [\"/a/b.lua\"]").unwrap();
         assert_eq!(ok.mode, ConfigMode::Enforce);
-        assert_eq!(ok.repos, vec![PathBuf::from("/a/b")]);
+        assert_eq!(ok.rules, vec![PathBuf::from("/a/b.lua")]);
+    }
+
+    #[test]
+    fn the_old_repos_key_fails_with_the_way_forward() {
+        let err = Config::parse("mode = \"observe\"\nrepos = [\"/a/b\"]").unwrap_err();
+        assert_eq!(err, REPOS_REMOVED);
+        assert!(err.contains("leukocyte add <path/to/rules.lua>"));
     }
 
     #[test]
@@ -210,7 +226,6 @@ mod tests {
         for p in [
             paths.socket(),
             paths.config_file(),
-            paths.personal_rules(),
             paths.action_log(),
             paths.daemon_log(),
         ] {
@@ -231,8 +246,8 @@ mod tests {
             Path::new("/Users/u/Library/Logs/leukocyte/actions.jsonl")
         );
         assert_eq!(
-            paths.personal_rules(),
-            Path::new("/Users/u/.config/leukocyte/rules.lua")
+            paths.config_file(),
+            Path::new("/Users/u/.config/leukocyte/config.toml")
         );
         assert!(Paths::resolve(None, None).is_err());
     }

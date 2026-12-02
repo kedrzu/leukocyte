@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted, 2026-11-26.
+Accepted, 2026-11-26. Since 2026-12-02 the record holds no repo
+(`rules-files-scope-themselves-the-runtime-knows-no-repos.md`).
 
 ## Context
 
@@ -17,7 +18,7 @@ which is known only while the process still has its parent chain.
   orphaned test tree of a live agent from an abandoned one, and a `nuxt dev` started from a live
   terminal looks like an orphan once reparented.
 - **In-memory origin.** When a process is first seen with its chain intact, record
-  `{ origin: ProcKey, kind: agent|terminal, repo }` and keep it after reparenting. Lost on a daemon
+  `{ origin: ProcKey, kind: agent|terminal }` and keep it after reparenting. Lost on a daemon
   restart, when it falls back to facts.
 - **Persisted origin.** Survives restarts, but adds a store with its own staleness and PID-reuse
   problems for a case the next scan mostly repairs, and a file of agent identity at rest.

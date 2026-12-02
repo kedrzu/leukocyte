@@ -133,7 +133,6 @@ impl<'a> Resolver<'a> {
                 }
                 None => Ok(Value::Nil),
             },
-            "repo" => path(lua, facts().and_then(|f| f.repo).as_ref().map(|r| r.root())),
             "env" => match process.cmdline().and_then(|c| c.env.as_ref()) {
                 Some(env) => {
                     let allowed = self

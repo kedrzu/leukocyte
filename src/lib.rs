@@ -1,4 +1,4 @@
-//! leukocyte: kills stale dev processes left by AI agents, by per-repo Luau rules.
+//! leukocyte: kills stale dev processes left by AI agents, by Luau rules.
 
 pub mod cli;
 pub mod daemon;

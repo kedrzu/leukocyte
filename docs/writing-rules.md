@@ -4,11 +4,19 @@ This guide is for whoever writes the rules for a repo, an AI agent included. `le
 it. leukocyte kills nothing on its own: every kill comes from a rule in a rules file, and a rule kills
 only with `enforce = true` while the daemon is in `enforce` mode.
 
-- A repo's rules live in `<repo>/.leukocyte/rules.lua`. They see only processes whose working
-  directory is inside that repo (any worktree counts). Commit the file with the repo.
-- Personal rules live in `~/.config/leukocyte/rules.lua` and see all of the user's processes.
-- Files reload on save. A file that fails to load keeps its previous version in force, and the error
-  shows in `leukocyte status`, the log and a notification.
+- A rules file is any Luau file registered with `leukocyte add <path/to/rules.lua>`. A repo's rules
+  conventionally live in `<repo>/.leukocyte/rules.lua`, committed with the repo.
+- Every registered file judges every process of the user. The daemon knows nothing about repos,
+  worktrees or git: a file that is about one repo scopes itself, by comparing `p.cwd` with the
+  repo's checkouts (see Scoping a file to its repo).
+- A rules file may have a data file: its sibling with the extension `.json` (`rules.lua` →
+  `rules.json`). The daemon reads it without interpreting it, and the rules see it as the read-only
+  global `data` (`{}` without the file). It holds what differs per machine, such as the paths of the
+  checkouts; generate it in the repo's setup script and gitignore it. Policy stays in the committed
+  rules file.
+- Files reload on save, a data file together with its rules file. A file that fails to load (a
+  broken rules file, invalid JSON in its data file) keeps its previous version in force, and the
+  error shows in `leukocyte status`, the log and a notification.
 
 ## Workflow
 
@@ -28,21 +36,68 @@ only with `enforce = true` while the daemon is in `enforce` mode.
    which commands start long-lived processes and what their command lines look like.
 2. **Write one rule per kind of process,** each with `enforce = false`. Match on the most specific
    part of the command line (a script path such as `nx/dist/bin/run-executor.js`, not `node`). Prefer
-   `when = "abandoned"` with an `idle` threshold; see Patterns below.
-3. **Register the repo:** `leukocyte add <repo>`. It reports a file that does not load. With
-   `enforce = false` nothing can be killed, whatever the mode.
-4. **Check against what runs now:** `leukocyte check` explains, per matched process, what each rule
+   `when = "abandoned"` with an `idle` threshold; see Patterns below. Scope the rules to the repo's
+   checkouts unless they are about a tool any project starts.
+3. **Generate the data file** the rules read (the checkouts' roots) from the repo's setup script,
+   and gitignore it.
+4. **Register the file:** `leukocyte add <repo>/.leukocyte/rules.lua`. It reports a file (or data
+   file) that does not load. With `enforce = false` nothing can be killed, whatever the mode.
+5. **Check against what runs now:** `leukocyte check` explains, per matched process, what each rule
    would do (`would kill`, `quarantined`, `protected`, `report only`, `no verdict: …`) and lists
-   evaluation errors. `leukocyte check <file>` tries a draft file inside a registered repo instead of
-   the registered one. `check` asks the running daemon, which `leukocyte install` starts. A rule that
-   matches processes it must not touch is too broad: narrow `match`, or add a `judge` that protects.
-5. **Observe** for a while of normal work: `leukocyte log -f` shows `would kill` lines with the rule
-   and the process. Every log event carries `source` (the rules file) and `rule`, so one repo's
+   evaluation errors. `leukocyte check <file>` judges by that file (and its data file) alone instead
+   of the registered ones; it need not be registered. `check` asks the running daemon, which
+   `leukocyte install` starts. A rule that matches processes it must not touch is too broad: narrow
+   `match`, decline them in the `judge` (`return false`), or protect them.
+6. **Observe** for a while of normal work: `leukocyte log -f` shows `would kill` lines with the rule
+   and the process. Every log event carries `source` (the rules file) and `rule`, so one file's
    lines can be filtered from `~/Library/Logs/leukocyte/actions.jsonl` with `jq`.
-6. **Enforce** a rule only after the checklist below holds for it: set `enforce = true` and save.
+7. **Enforce** a rule only after the checklist below holds for it: set `enforce = true` and save.
    The daemon kills only when the user has also run `leukocyte mode enforce`; leave that to the user.
 
 ## Patterns
+
+### Scoping a file to its repo
+
+The data file lists the directories that hold the repo's checkouts, for example the main checkout
+and the parent directories of its worktrees, as `.leukocyte/rules.json`:
+
+```json
+{ "roots": ["/Users/me/src/product", "/Users/me/src/product-worktrees"] }
+```
+
+The rules decline every process outside them. A judge returning `false` means no verdict, whatever
+the declarative part says, so another file's verdict on that process stands; `"protect"` would veto
+other files' kills, and `nil` would keep this rule's own kill:
+
+```lua
+local function under(path, root)
+  return path == root or string.sub(path, 1, #root + 1) == root .. "/"
+end
+
+local function in_repo(p)
+  if p.cwd == nil then return false end
+  for _, root in ipairs(data.roots or {}) do
+    if under(p.cwd, root) then return true end
+  end
+  return false
+end
+
+return {
+  api = 1,
+  rules = {
+    { name = "orphaned nx executors", match = "nx/dist/bin/run-executor.js",
+      when = "abandoned", idle = "20m", enforce = false,
+      judge = function(p) if not in_repo(p) then return false end end },
+  },
+}
+```
+
+macOS keeps reporting the working directory of a process after the directory is deleted, so a
+process left behind by a removed worktree still matches its root. List parent directories of
+worktrees rather than each worktree, so a worktree created later is covered without regenerating
+the file.
+
+### Common processes
 
 Orphaned task-runner executors, killed once their agent is gone and they have been idle:
 
@@ -106,8 +161,8 @@ return {
 }
 ```
 
-More, with comments: `examples/repo-rules.lua` and `examples/personal-rules.lua` in the leukocyte
-repository.
+More, with comments: `examples/repo-rules.lua` (with `examples/repo-rules.json`) and
+`examples/global-rules.lua` in the leukocyte repository.
 
 ## Before `enforce = true`
 
@@ -119,10 +174,12 @@ repository.
   anything still in use. `always` is for protect rules and report-only rules.
 - `idle` is longer than the longest pause in normal use (a long build step, a debugger session).
 - A judge returns `nil` (not `"kill"`) when a fact it needs is `nil`.
+- A file about one repo declines (`return false`) every process outside the repo's checkouts.
 
 ## Reference
 
-A file returns `api = 1`, `rules`, and optionally `env`. Unknown keys are load errors.
+A file returns `api = 1`, `rules`, and optionally `env`. Unknown keys are load errors. The global
+`data` is the file's data file (JSON objects and arrays as read-only tables, `null` as `nil`), or `{}`.
 
 | Rule key     | Default       | Meaning                                                                                                                                     |
 | ------------ | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -135,13 +192,13 @@ A file returns `api = 1`, `rules`, and optionally `env`. Unknown keys are load e
 | `grace`      | `"5s"`        | Time between the first signal and `SIGKILL`.                                                                                                |
 | `signal`     | `"TERM"`      | The first signal: `"TERM"`, `"INT"`, `"HUP"` or `"QUIT"`.                                                                                   |
 | `enforce`    | `false`       | Without it a kill is only logged as "would kill", whatever the mode.                                                                        |
-| `judge`      | none          | `function(p)` returning `"kill"`, `"report"` or `"protect"` and an optional reason, or `nil` to keep the declarative verdict.               |
+| `judge`      | none          | `function(p)` returning `"kill"`, `"report"` or `"protect"` and an optional reason, `nil` to keep the declarative verdict, or `false` for no verdict. |
 
 Durations are `"<n>s|m|h|d"` or combinations such as `"1h30m"`.
 
 The declarative part is a kill when `when` holds and `idle` is met. `judge` is then called for every
-process the matcher hits, whether or not that holds, and a verb it returns replaces the declarative
-verdict. A judge has 10 ms and the file's Luau state 8 MiB; a judge that errors, runs over budget or
+process the matcher hits, whether or not that holds; a verb it returns replaces the declarative
+verdict, and `false` drops it. A judge has 10 ms and the file's Luau state 8 MiB; a judge that errors, runs over budget or
 returns garbage gives no verdict, and no verdict never kills. The sandbox has no `io`, `os`,
 `require` or `debug`.
 
@@ -159,12 +216,11 @@ returns garbage gives no verdict, and no verdict never kills. The sandbox has no
 | `orphan`              | Reparented to launchd.                                                                                        |
 | `session_alive`       | Whether its session leader still runs.                                                                        |
 | `origin`              | `{ kind = "agent" or "terminal", alive = true/false }`; both `nil` when the origin is unknown.                |
-| `repo`                | Root of the registered repo it belongs to.                                                                    |
 | `env`                 | The variables named in the file's `env` (identity variables such as `CLAUDE_PID` are never visible).          |
 | `clients`             | TCP connections from clients to its listening ports.                                                          |
 | `listening`           | Its listening TCP ports.                                                                                      |
 | `parent`, `children`  | Neighbouring processes, as the same kind of view.                                                             |
-| `newer_twins`         | Live processes with the same executable and argv, in the same repo, started after it.                         |
+| `newer_twins`         | Live processes with the same executable and argv, started after it, wherever they run.                        |
 
 **Origin.** When the daemon first sees a process with its parent chain intact, it records the nearest
 agent ancestor (argv0 `claude`, `codex`, `cursor-agent`, `aider`, `opencode`), or else the topmost

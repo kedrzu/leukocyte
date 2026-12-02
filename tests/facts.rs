@@ -2,12 +2,11 @@
 
 use std::io::Write;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use leukocyte::facts::table::ProcessTable;
-use leukocyte::facts::{FactStore, OriginFacts, OriginKind, ProcFacts, ProcKey, Repos};
+use leukocyte::facts::{FactStore, OriginFacts, OriginKind, ProcFacts, ProcKey};
 use leukocyte::platform;
 
 const SLEEPER_ARG: &str = "leukocyte-test-sleeper";
@@ -91,19 +90,6 @@ mod support {
         store.view(table).facts(key).unwrap()
     }
 
-    pub fn git(dir: &Path, args: &[&str]) {
-        let status = common::status(
-            Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-                .args(args)
-                .current_dir(dir)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null()),
-        )
-        .unwrap();
-        assert!(status.success(), "git {args:?}");
-    }
-
     pub fn agent_origin(alive: bool) -> OriginFacts {
         OriginFacts {
             kind: Some(OriginKind::Agent),
@@ -115,16 +101,12 @@ mod support {
 use support::*;
 
 /// An agent starts a launcher that starts a daemon and exits, as `npx agent-browser` does: the
-/// daemon is reparented to launchd and keeps the origin and repo recorded while the chain was
-/// intact.
+/// daemon is reparented to launchd and keeps the origin recorded while the chain was intact.
 #[test]
-fn a_reparented_daemon_keeps_its_origin_and_repo() {
+fn a_reparented_daemon_keeps_its_origin() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
     std::fs::create_dir_all(root.join("src")).unwrap();
-    git(&root, &["init", "-q"]);
-    let mut repos = Repos::default();
-    let id = repos.register(&root).unwrap();
 
     // The "agent" is a shell named `claude`; its launcher waits on stdin before exiting.
     let script = "/bin/sh -c '/bin/sleep 30 & read x'; /bin/sleep 30; true";
@@ -147,11 +129,10 @@ fn a_reparented_daemon_keeps_its_origin_and_repo() {
     let _daemon = Descendant(daemon);
     let agent_key = table.by_pid(agent.pid()).unwrap().key();
 
-    let mut store = FactStore::new(repos);
+    let mut store = FactStore::new();
     store.update(&table);
     let first = facts(&store, &table, daemon);
     assert_eq!(first.origin, agent_origin(true));
-    assert_eq!(first.repo, Some(id.clone()));
     assert!(!first.orphan);
 
     agent.0.stdin.take().unwrap().write_all(b"\n").unwrap();
@@ -160,7 +141,6 @@ fn a_reparented_daemon_keeps_its_origin_and_repo() {
     let reparented = facts(&store, &table, daemon);
     assert!(reparented.orphan);
     assert_eq!(reparented.origin, agent_origin(true));
-    assert_eq!(reparented.repo, Some(id.clone()));
 
     // The agent's own `sleep` is ours too: stop it along with the agent.
     let agent_sleep = table
@@ -172,28 +152,23 @@ fn a_reparented_daemon_keeps_its_origin_and_repo() {
     let table = scan(&mut store);
     let orphaned = facts(&store, &table, daemon);
     assert_eq!(orphaned.origin, agent_origin(false));
-    assert_eq!(orphaned.repo, Some(id));
 
     // A restarted daemon has no record: unknown, never dead.
-    let mut restarted = FactStore::new(Repos::default());
+    let mut restarted = FactStore::new();
     let table = scan(&mut restarted);
     let unknown = facts(&restarted, &table, daemon).origin;
     assert_eq!(unknown.kind, None);
     assert_eq!(unknown.alive, None);
 }
 
+/// macOS keeps reporting the path of a working directory that was deleted, so a rule can still
+/// tell which checkout a process ran in after its worktree is gone, and a restarted daemon,
+/// which remembers nothing, sees the same.
 #[test]
-fn a_process_keeps_its_repo_after_its_worktree_is_deleted() {
+fn the_cwd_of_a_deleted_directory_is_still_reported() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("repo");
-    std::fs::create_dir_all(&root).unwrap();
-    git(&root, &["init", "-q"]);
-    git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
-    git(&root, &["worktree", "add", "-q", "../wt"]);
-    let wt = tmp.path().join("wt");
-    let mut repos = Repos::default();
-    let id = repos.register(&root).unwrap();
-
+    let wt = tmp.path().canonicalize().unwrap().join("wt");
+    std::fs::create_dir_all(&wt).unwrap();
     let child = Spawned::new(
         Command::new("/bin/sleep")
             .arg("30")
@@ -201,18 +176,12 @@ fn a_process_keeps_its_repo_after_its_worktree_is_deleted() {
             .current_dir(&wt),
     );
     let key = platform::base_info(child.pid()).unwrap().key;
-    let mut store = FactStore::new(repos.clone());
-    let table = scan(&mut store);
-    assert_eq!(facts(&store, &table, key).repo, Some(id.clone()));
+    let table = snapshot();
+    assert_eq!(table.get(key).unwrap().cwd(), Some(wt.as_path()));
 
     std::fs::remove_dir_all(&wt).unwrap();
-    let table = scan(&mut store);
-    assert_eq!(facts(&store, &table, key).repo, Some(id));
-
-    // The deleted directory no longer resolves: the repo above came from memory.
-    let mut fresh = FactStore::new(repos);
-    let table = scan(&mut fresh);
-    assert_eq!(facts(&fresh, &table, key).repo, None);
+    let table = snapshot();
+    assert_eq!(table.get(key).unwrap().cwd(), Some(wt.as_path()));
 }
 
 /// A daemon first seen already orphaned takes its origin from `CLAUDE_PID`.
@@ -240,7 +209,7 @@ fn an_orphan_takes_its_origin_from_claude_pid() {
     });
     let _orphan = Descendant(orphan);
 
-    let mut store = FactStore::new(Repos::default());
+    let mut store = FactStore::new();
     let table = scan(&mut store);
     assert_eq!(facts(&store, &table, orphan).origin, agent_origin(true));
 
@@ -264,7 +233,7 @@ fn a_sleeping_process_grows_idle_and_a_busy_one_does_not() {
     );
     std::thread::sleep(Duration::from_millis(300));
 
-    let mut store = FactStore::new(Repos::default());
+    let mut store = FactStore::new();
     let table = scan(&mut store);
     let idle_key = table.by_pid(idle.pid()).unwrap().key();
     let busy_key = table.by_pid(busy.pid()).unwrap().key();

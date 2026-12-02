@@ -3,7 +3,7 @@
 A macOS daemon that kills stale dev processes left behind by AI coding agents: orphaned test runners,
 `nx` executors, headless browsers. It runs as a LaunchAgent, scans your own processes every 5 s,
 remembers which agent or terminal started each one, and applies rules written in Luau (a Lua dialect).
-It ships no built-in kill rules: each repository owns its rules, and you may add personal ones.
+It ships no built-in kill rules: you register rules files, typically one committed in each repository.
 
 A fresh install only observes. Nothing is killed until you run `leukocyte mode enforce` and a rule
 says `enforce = true`.
@@ -19,7 +19,7 @@ leukocyte install                          # writes and starts the LaunchAgent
 daemon sees its app replaced and restarts from the new one within about 10 seconds. After
 `brew uninstall --cask leukocyte` it sees the app gone, removes its LaunchAgent and exits within about
 two minutes; run `leukocyte uninstall` first to stop it at once. `--zap` deletes the data, logs and
-personal rules too.
+config too.
 
 For development, `cargo install --git https://github.com/kedrzu/leukocyte` builds a bare binary. It
 runs the daemon the same way but cannot post notifications (see below).
@@ -40,26 +40,27 @@ binary does not run from `Leukocyte.app`. Errors reach `status` and the log what
 ## Use
 
 ```sh
-leukocyte add ~/src/my-repo   # apply ~/src/my-repo/.leukocyte/rules.lua; `remove` undoes it
+leukocyte add ~/src/my-repo/.leukocyte/rules.lua   # register a rules file; `remove` undoes it
 leukocyte check               # what every rule would do to the processes running now; never kills
-leukocyte check try.lua       # the same with a draft rules file inside a registered repo
+leukocyte check try.lua       # the same by a draft rules file alone, registered or not
 leukocyte status              # mode, last scan, loaded rules files and their errors, kills in flight
 leukocyte log [-f]            # the action log: kills, would-kills, reports, kill reports, errors
 leukocyte keep <pid>          # never kill this process (until it exits or the daemon restarts)
 leukocyte mode enforce        # start killing; `mode observe` goes back to logging only
-leukocyte guide               # how to write rules for a repo (for you or an agent)
+leukocyte guide               # how to write rules (for you or an agent)
 ```
 
-Rules files reload on save. A file that fails to load keeps its previous version in force, and the
-error shows in `status`, the log and a notification.
+Rules files reload on save, with their data files. A file that fails to load keeps its previous
+version in force, and the error shows in `status`, the log and a notification.
 
 ## Writing rules
 
-A repo's rules live in `<repo>/.leukocyte/rules.lua` and apply only to processes whose working
-directory is inside that repo (any worktree counts); personal rules live in
-`~/.config/leukocyte/rules.lua`. A rule names the processes it matches (a substring or regex of the
-command line), the condition (abandoned by its agent, orphaned, idle for a while) and optionally a
-Luau `judge`:
+Every registered rules file judges every process of yours; the daemon knows nothing about repos or
+git. A repo's rules, conventionally `<repo>/.leukocyte/rules.lua`, scope themselves by comparing a
+process's working directory with the repo's checkouts, which they read from an optional data file
+next to them (`rules.json`, exposed to the rules as `data`; generate it per machine and gitignore
+it). A rule names the processes it matches (a substring or regex of the command line), the condition
+(abandoned by its agent, orphaned, idle for a while) and optionally a Luau `judge`:
 
 ```lua
 return {
@@ -71,10 +72,11 @@ return {
 }
 ```
 
-The guide, with the workflow for writing rules for a repo, patterns and the full reference, is
-[`docs/writing-rules.md`](docs/writing-rules.md); `leukocyte guide` prints it, so an agent working in
-any repo can read it. Examples: [`examples/repo-rules.lua`](examples/repo-rules.lua),
-[`examples/personal-rules.lua`](examples/personal-rules.lua).
+The guide, with the workflow for writing a repo's rules, scoping them, patterns and the full
+reference, is [`docs/writing-rules.md`](docs/writing-rules.md); `leukocyte guide` prints it, so an
+agent working in any repo can read it. Examples: [`examples/repo-rules.lua`](examples/repo-rules.lua)
+with [`examples/repo-rules.json`](examples/repo-rules.json),
+[`examples/global-rules.lua`](examples/global-rules.lua).
 
 ## Safety
 
@@ -96,7 +98,7 @@ any repo can read it. Examples: [`examples/repo-rules.lua`](examples/repo-rules.
 ## Footprint
 
 Measured 2026-11-26 on an Apple Silicon Mac with about 950 processes, release build, observe mode,
-`examples/personal-rules.lua` as the personal rules (so every process's command line is read on
+`examples/global-rules.lua` as the only rules file (so every process's command line is read on
 every scan), 10 minutes sampled every 10 s with `scripts/footprint.sh --spawn 10`:
 
 | Measure        | min     | avg     | max     |

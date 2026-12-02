@@ -16,11 +16,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use crate::daemon::config::{Config, ConfigMode, Paths};
 use crate::daemon::ipc::{self, Request, Response};
 use crate::daemon::run_daemon;
-use crate::facts::Repos;
 use crate::platform::NotifyState;
 use crate::platform::launchd;
 use crate::platform::notify::{self, PromptOutcome};
-use crate::rules::RuleSet;
+use crate::rules::{RuleSet, data_path};
 
 /// How long `install` waits for the new daemon to answer.
 const INSTALL_WAIT: Duration = Duration::from_secs(3);
@@ -30,7 +29,7 @@ const FOLLOW_POLL: Duration = Duration::from_millis(250);
 #[derive(Parser)]
 #[command(
     version,
-    about = "Kills stale dev processes left by AI agents, by per-repo Luau rules"
+    about = "Kills stale dev processes left by AI agents, by Luau rules"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -48,29 +47,30 @@ enum Cmd {
     },
     /// Stop the daemon and remove its LaunchAgent
     Uninstall,
-    /// Register a repo: the daemon then applies its .leukocyte/rules.lua
+    /// Register a rules file: the daemon then judges every process by it
     ///
-    /// A rules file that does not load is reported at once, but the repo is registered anyway
-    /// (a warning, exit code 0): the daemon applies the file as soon as it loads.
+    /// Its data file, if any, is the sibling with the extension .json (rules.lua → rules.json),
+    /// read by the rules as `data`. A file that does not load is reported at once, but it is
+    /// registered anyway (a warning, exit code 0): the daemon applies it as soon as it loads.
     Add {
-        /// The repo's root (or any worktree of it)
-        repo: PathBuf,
+        /// The rules file, such as <repo>/.leukocyte/rules.lua
+        file: PathBuf,
     },
-    /// Unregister a repo
-    Remove { repo: PathBuf },
+    /// Unregister a rules file
+    Remove { file: PathBuf },
     /// Never kill the running process with this pid (until it exits or the daemon restarts)
     Keep { pid: i32 },
     /// Show what the daemon is doing
     Status,
     /// Explain what the rules would do to the processes running now; never kills anything
     ///
-    /// With a rules file, judges the processes of the repo that holds the file by that file
-    /// instead of the registered rules. Without one, explains the registered rules.
+    /// With a rules file (and its data file), judges every process by that file alone,
+    /// registered or not. Without one, explains the registered rules.
     Check {
-        /// A rules file to try out, inside a registered repo
-        rules: Option<PathBuf>,
+        /// A rules file to try out
+        file: Option<PathBuf>,
     },
-    /// Print the guide to writing rules: the workflow for a repo, patterns, the reference
+    /// Print the guide to writing rules: the workflow, patterns, the reference
     Guide,
     /// Print the action log
     Log {
@@ -154,8 +154,8 @@ fn dispatch(command: Cmd) -> Result<ExitCode, CliError> {
             println!("uninstalled the LaunchAgent; config and logs are left in place");
             Ok(())
         }
-        Cmd::Add { repo } => add(&paths, &repo),
-        Cmd::Remove { repo } => remove(&paths, &repo),
+        Cmd::Add { file } => add(&paths, &file),
+        Cmd::Remove { file } => remove(&paths, &file),
         Cmd::Keep { pid } => match ask(&Request::Keep { pid })? {
             Response::Kept { pid, .. } => {
                 println!("keeping pid {pid} until it exits or the daemon restarts");
@@ -170,7 +170,7 @@ fn dispatch(command: Cmd) -> Result<ExitCode, CliError> {
             }
             other => unexpected(&other),
         },
-        Cmd::Check { rules } => check(rules.as_deref()),
+        Cmd::Check { file } => check(file.as_deref()),
         Cmd::Guide => {
             print!("{}", crate::rules::GUIDE);
             Ok(())
@@ -281,96 +281,73 @@ fn write_config(paths: &Paths, config: &Config) -> Result<(), CliError> {
     })
 }
 
-fn add(paths: &Paths, repo: &Path) -> Result<(), CliError> {
-    // The daemon registers with the same call, so what is accepted here is accepted there.
-    let repo = Repos::default()
-        .register(repo)
-        .or_else(|e| fail(format!("{}: {e}", repo.display())))?
-        .root()
-        .to_owned();
-    let rules = repo.join(".leukocyte/rules.lua");
-    if rules.exists() {
-        match RuleSet::load_file(&rules) {
-            Ok(set) => println!("{}: {} rules load", rules.display(), set.rules().len()),
-            Err(e) => eprintln!(
-                "WARNING: the rules do not load, and nothing from this repo applies until they do:\n  {e}"
-            ),
-        }
-    } else {
-        println!("note: {} does not exist yet", rules.display());
+/// The absolute path of an existing rules file, refusing a directory (a repo given the way
+/// leukocyte before 0.4 registered repos).
+fn rules_file(file: &Path) -> Result<PathBuf, CliError> {
+    let path = fs::canonicalize(file).or_else(|e| fail(format!("{}: {e}", file.display())))?;
+    if path.is_dir() {
+        return fail(format!(
+            "{} is a directory: give the rules file itself, e.g. {}",
+            file.display(),
+            path.join(".leukocyte/rules.lua").display()
+        ));
+    }
+    Ok(path)
+}
+
+fn add(paths: &Paths, file: &Path) -> Result<(), CliError> {
+    let file = rules_file(file)?;
+    let data = data_path(&file);
+    match RuleSet::load_file(&file) {
+        Ok(set) if data.exists() => println!(
+            "{}: {} rules load, with data from {}",
+            file.display(),
+            set.rules().len(),
+            data.display()
+        ),
+        Ok(set) => println!("{}: {} rules load", file.display(), set.rules().len()),
+        Err(e) => eprintln!(
+            "WARNING: the rules do not load, and nothing from this file applies until they do:\n  {e}"
+        ),
     }
     let mut config = read_config(paths)?;
-    if config.repos.contains(&repo) {
-        println!("{} is already registered", repo.display());
+    if config.rules.contains(&file) {
+        println!("{} is already registered", file.display());
         return Ok(());
     }
-    config.repos.push(repo.clone());
+    config.rules.push(file.clone());
     write_config(paths, &config)?;
-    println!("registered {}", repo.display());
+    println!("registered {}", file.display());
     Ok(())
 }
 
-fn remove(paths: &Paths, repo: &Path) -> Result<(), CliError> {
+fn remove(paths: &Paths, file: &Path) -> Result<(), CliError> {
     let mut config = read_config(paths)?;
-    // The path may be gone (a deleted checkout): then only the spelling given can match.
-    let canonical = fs::canonicalize(repo).ok();
-    let before = config.repos.len();
+    // The file may be gone (a deleted checkout): then only the spelling given can match.
+    let canonical = fs::canonicalize(file).ok();
+    let before = config.rules.len();
     config
-        .repos
-        .retain(|r| r != repo && canonical.as_ref() != Some(r));
-    if config.repos.len() == before {
-        return fail(format!("{} is not registered", repo.display()));
+        .rules
+        .retain(|r| r != file && canonical.as_ref() != Some(r));
+    if config.rules.len() == before {
+        return fail(format!("{} is not registered", file.display()));
     }
     write_config(paths, &config)?;
-    println!("removed {}", repo.display());
+    println!("removed {}", file.display());
     Ok(())
 }
 
-/// The root of the checkout holding `file`: its nearest ancestor with a `.git`.
-fn repo_root_of(file: &Path) -> Option<PathBuf> {
-    file.ancestors()
-        .skip(1)
-        .find(|d| d.join(".git").exists())
-        .map(Path::to_owned)
-}
-
-fn check(rules: Option<&Path>) -> Result<(), CliError> {
-    let request = match rules {
-        None => Request::Check {
-            repo_path: None,
-            rules: None,
-        },
-        Some(file) => {
-            let file =
-                fs::canonicalize(file).or_else(|e| fail(format!("{}: {e}", file.display())))?;
-            let text = fs::read_to_string(&file)
-                .or_else(|e| fail(format!("cannot read {}: {e}", file.display())))?;
-            let Some(root) = repo_root_of(&file) else {
-                return fail(format!("{} is not inside a git repo", file.display()));
-            };
-            Request::Check {
-                repo_path: Some(root.display().to_string()),
-                rules: Some(text),
-            }
-        }
+fn check(file: Option<&Path>) -> Result<(), CliError> {
+    let file = file.map(rules_file).transpose()?;
+    let request = Request::Check {
+        file: file.map(|f| f.display().to_string()),
     };
-    match ask(&request) {
-        Ok(Response::Check(reply)) => {
+    match ask(&request)? {
+        Response::Check(reply) => {
             print!("{}", render::check(&reply));
             Ok(())
         }
-        Ok(other) => unexpected(&other),
-        Err(CliError::Message(message)) if message.contains("is not a registered repo") => {
-            let hint = match &request {
-                Request::Check {
-                    repo_path: Some(root),
-                    ..
-                } => format!("\nregister it with: leukocyte add {root}"),
-                _ => String::new(),
-            };
-            fail(format!("{message}{hint}"))
-        }
-        Err(e) => Err(e),
+        other => unexpected(&other),
     }
 }
 

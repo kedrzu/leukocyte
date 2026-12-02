@@ -86,6 +86,26 @@ fn reports_on(home: &Path, pid: i32) -> Vec<String> {
         .collect()
 }
 
+/// Registers `<config>/rules.lua` in the config, before the daemon starts, and returns its path.
+fn register(paths: &Paths) -> PathBuf {
+    paths.create_dirs().unwrap();
+    let rules = paths.config.join("rules.lua");
+    Config {
+        mode: ConfigMode::Observe,
+        rules: vec![rules.clone()],
+    }
+    .write(&paths.config_file())
+    .unwrap();
+    rules
+}
+
+/// Writes `text` as a rules file outside the config and returns its path, for a `check`.
+fn adhoc(home: &Path, text: &str) -> String {
+    let path = home.join("adhoc.lua");
+    fs::write(&path, text).unwrap();
+    path.display().to_string()
+}
+
 fn mode_bits(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
@@ -98,30 +118,27 @@ fn a_fresh_home_starts_in_observe_mode() {
     assert!(text.contains("mode = \"observe\""), "{text}");
     assert_eq!(d.config.mode, ConfigMode::Observe);
     assert_eq!(d.status_reply().mode, ConfigMode::Observe);
-    assert!(d.config.repos.is_empty());
+    assert!(d.config.rules.is_empty());
 }
 
 #[test]
 fn a_rules_edit_takes_effect_next_scan_and_a_broken_one_keeps_the_last_valid_rules() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = Paths::under(tmp.path());
+    let rules = register(&paths);
     let needle = marker("reload");
     let child = Spawned::new(&[&needle], None);
     let mut d = daemon(tmp.path());
 
-    fs::write(paths.personal_rules(), report_rules("first", &needle)).unwrap();
+    fs::write(&rules, report_rules("first", &needle)).unwrap();
     d.tick();
     assert_eq!(reports_on(tmp.path(), child.pid()), ["first"]);
 
-    fs::write(
-        paths.personal_rules(),
-        "return { api = 1, rules = { { name = 1 } } }",
-    )
-    .unwrap();
+    fs::write(&rules, "return { api = 1, rules = { { name = 1 } } }").unwrap();
     d.tick();
     let status = d.status_reply();
-    assert!(status.personal.loaded);
-    assert!(status.personal.error.is_some(), "{status:?}");
+    assert!(status.rules[0].loaded);
+    assert!(status.rules[0].error.is_some(), "{status:?}");
     assert_eq!(reports_on(tmp.path(), child.pid()), ["first", "first"]);
     let broken = events(tmp.path())
         .iter()
@@ -134,52 +151,115 @@ fn a_rules_edit_takes_effect_next_scan_and_a_broken_one_keeps_the_last_valid_rul
     d.tick();
     assert_eq!(notifications(&d).len(), 1);
 
-    fs::write(paths.personal_rules(), report_rules("second", &needle)).unwrap();
+    fs::write(&rules, report_rules("second", &needle)).unwrap();
     d.tick();
     assert_eq!(
         reports_on(tmp.path(), child.pid()),
         ["first", "first", "first", "second"]
     );
-    assert!(d.status_reply().personal.error.is_none());
+    assert!(d.status_reply().rules[0].error.is_none());
 }
 
 #[test]
-fn repo_rules_judge_only_the_repos_processes_and_a_broken_repo_file_shows_in_status() {
+fn every_registered_file_judges_every_process_and_a_missing_or_broken_file_shows_in_status() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = Paths::under(tmp.path());
-    let repo = tmp.path().canonicalize().unwrap().join("repo");
-    fs::create_dir_all(repo.join(".git")).unwrap();
-    fs::create_dir_all(repo.join(".leukocyte")).unwrap();
-    let needle = marker("repo");
-    let rules = repo.join(".leukocyte/rules.lua");
-    fs::write(&rules, report_rules("repo-rule", &needle)).unwrap();
-    let missing = tmp.path().join("not-a-repo");
-    let mut d = daemon(tmp.path());
-    let config = Config {
+    let root = tmp.path().canonicalize().unwrap();
+    let a = root.join("a/.leukocyte/rules.lua");
+    let b = root.join("b/team.lua");
+    let missing = root.join("gone/rules.lua");
+    let (needle_a, needle_b) = (marker("files-a"), marker("files-b"));
+    for (file, name, needle) in [(&a, "a-rule", &needle_a), (&b, "b-rule", &needle_b)] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, report_rules(name, needle)).unwrap();
+    }
+    paths.create_dirs().unwrap();
+    Config {
         mode: ConfigMode::Observe,
-        repos: vec![repo.clone(), missing],
-    };
-    config.write(&paths.config_file()).unwrap();
+        rules: vec![a.clone(), b.clone(), missing, a.clone()],
+    }
+    .write(&paths.config_file())
+    .unwrap();
+    let mut d = daemon(tmp.path());
 
-    let inside = Spawned::new(&[&needle], Some(&repo));
-    let outside = Spawned::new(&[&needle], Some(tmp.path()));
+    // Neither process runs under the directory of either file: every file judges both.
+    let child_a = Spawned::new(&[&needle_a], Some(&root));
+    let child_b = Spawned::new(&[&needle_b], Some(Path::new("/")));
     d.tick();
-    assert_eq!(reports_on(tmp.path(), inside.pid()), ["repo-rule"]);
-    assert!(reports_on(tmp.path(), outside.pid()).is_empty());
+    assert_eq!(reports_on(tmp.path(), child_a.pid()), ["a-rule"]);
+    assert_eq!(reports_on(tmp.path(), child_b.pid()), ["b-rule"]);
 
     let status = d.status_reply();
-    assert_eq!(status.repos.len(), 2);
-    assert!(status.repos[0].rules.loaded);
-    assert!(status.repos[1].register_error.is_some());
+    // A path listed twice is loaded once.
+    assert_eq!(status.rules.len(), 3);
+    assert!(status.rules[0].loaded && status.rules[1].loaded);
+    assert!(!status.rules[2].loaded && status.rules[2].error.is_none());
 
-    fs::write(&rules, "return {").unwrap();
+    fs::write(&a, "return {").unwrap();
     d.tick();
     let status = d.status_reply();
-    assert!(status.repos[0].rules.loaded);
-    assert!(status.repos[0].rules.error.is_some());
+    assert!(status.rules[0].loaded);
+    assert!(status.rules[0].error.is_some());
+    assert_eq!(reports_on(tmp.path(), child_a.pid()), ["a-rule", "a-rule"]);
+}
+
+#[test]
+fn the_data_file_reaches_the_rules_and_invalid_json_keeps_the_last_valid_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::under(tmp.path());
+    let rules = register(&paths);
+    let data = paths.config.join("rules.json");
+    let needle = marker("data");
+    let child = Spawned::new(&[&needle], None);
+    let named_by_data = format!(
+        r#"return {{ api = 1, rules = {{
+            {{ name = data.name or "no-data", match = "{needle}",
+               judge = function(p) return "report" end }},
+        }} }}"#
+    );
+    fs::write(&rules, named_by_data).unwrap();
+    let mut d = daemon(tmp.path());
+    d.tick();
+    fs::write(&data, r#"{ "name": "from-data" }"#).unwrap();
+    d.tick();
+    assert!(d.status_reply().rules[0].data);
+    fs::write(&data, "{ broken").unwrap();
+    d.tick();
     assert_eq!(
-        reports_on(tmp.path(), inside.pid()),
-        ["repo-rule", "repo-rule"]
+        reports_on(tmp.path(), child.pid()),
+        ["no-data", "from-data", "from-data"]
+    );
+    let status = d.status_reply();
+    let error = status.rules[0].error.as_deref().unwrap();
+    assert!(error.contains("rules.json: invalid JSON"), "{error}");
+    let logged = events(tmp.path())
+        .into_iter()
+        .filter(|e| e["event"] == "rules_error")
+        .count();
+    assert_eq!(logged, 1);
+}
+
+#[test]
+fn the_old_repos_key_is_a_loud_config_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::under(tmp.path());
+    paths.create_dirs().unwrap();
+    fs::write(
+        paths.config_file(),
+        "mode = \"observe\"\nrepos = [\"/a\"]\n",
+    )
+    .unwrap();
+    let d = daemon(tmp.path());
+    let error = d.status_reply().config_error.unwrap();
+    assert!(
+        error.contains("leukocyte add <path/to/rules.lua>"),
+        "{error}"
+    );
+    assert_eq!(notifications(&d).len(), 1);
+    assert!(
+        events(tmp.path())
+            .iter()
+            .any(|e| e["event"] == "config_error")
     );
 }
 
@@ -214,6 +294,7 @@ const SECRETS: [&str; 4] = [
 fn argv_secrets_never_reach_the_log_status_or_check_and_the_files_are_private() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = Paths::under(tmp.path());
+    let rules = register(&paths);
     let needle = marker("privacy");
     let child = Spawned::new(
         &[
@@ -227,7 +308,7 @@ fn argv_secrets_never_reach_the_log_status_or_check_and_the_files_are_private() 
         None,
     );
     let mut d = daemon(tmp.path());
-    fs::write(paths.personal_rules(), report_rules("privacy", &needle)).unwrap();
+    fs::write(&rules, report_rules("privacy", &needle)).unwrap();
     d.tick();
 
     let log = fs::read_to_string(paths.action_log()).unwrap();
@@ -236,10 +317,7 @@ fn argv_secrets_never_reach_the_log_status_or_check_and_the_files_are_private() 
         log.contains(&needle),
         "the argv was not logged at all: {log}"
     );
-    let Response::Check(check) = d.handle(Request::Check {
-        repo_path: None,
-        rules: None,
-    }) else {
+    let Response::Check(check) = d.handle(Request::Check { file: None }) else {
         panic!("check failed");
     };
     let explained = check
@@ -249,8 +327,7 @@ fn argv_secrets_never_reach_the_log_status_or_check_and_the_files_are_private() 
         .unwrap();
     assert!(explained.argv.as_ref().unwrap().contains(&needle));
     let Response::Check(adhoc) = d.handle(Request::Check {
-        repo_path: None,
-        rules: Some(report_rules("adhoc", &needle)),
+        file: Some(adhoc(tmp.path(), &report_rules("adhoc", &needle))),
     }) else {
         panic!("ad-hoc check failed");
     };
@@ -288,22 +365,10 @@ fn sleeper() {
 fn identity_values_never_reach_the_log_status_or_check() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = Paths::under(tmp.path());
-    let repo = tmp.path().canonicalize().unwrap().join("repo");
-    fs::create_dir_all(repo.join(".git")).unwrap();
-    fs::create_dir_all(repo.join(".leukocyte")).unwrap();
     let needle = marker("identity");
-    fs::write(
-        repo.join(".leukocyte/rules.lua"),
-        report_rules("identity", &needle),
-    )
-    .unwrap();
+    let rules = register(&paths);
+    fs::write(&rules, report_rules("identity", &needle)).unwrap();
     let mut d = daemon(tmp.path());
-    Config {
-        mode: ConfigMode::Observe,
-        repos: vec![repo.clone()],
-    }
-    .write(&paths.config_file())
-    .unwrap();
     let agent_id = format!("sentinel-agent-{}", std::process::id());
     let session_id = format!("sentinel-session-{}", std::process::id());
     let mut cmd = Command::new(std::env::current_exe().unwrap());
@@ -311,7 +376,6 @@ fn identity_values_never_reach_the_log_status_or_check() {
         .args([SLEEPER_ARG, &needle])
         .env("PASEO_AGENT_ID", &agent_id)
         .env("CLAUDE_CODE_SESSION_ID", &session_id)
-        .current_dir(&repo)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -326,8 +390,8 @@ fn identity_values_never_reach_the_log_status_or_check() {
         ["identity", "identity"],
         "{log}"
     );
-    let check = |d: &mut Daemon, repo_path: Option<String>, rules: Option<String>| {
-        let Response::Check(check) = d.handle(Request::Check { repo_path, rules }) else {
+    let check = |d: &mut Daemon, file: Option<String>| {
+        let Response::Check(check) = d.handle(Request::Check { file }) else {
             panic!("check failed");
         };
         assert!(check.explanations.iter().any(|e| e.pid == child.pid()));
@@ -335,14 +399,13 @@ fn identity_values_never_reach_the_log_status_or_check() {
     };
     let outputs = [
         ("action log", log),
-        ("check", check(&mut d, None, None)),
-        (
-            "check of the repo",
-            check(&mut d, Some(repo.display().to_string()), None),
-        ),
+        ("check", check(&mut d, None)),
         (
             "ad-hoc check",
-            check(&mut d, None, Some(report_rules("adhoc", &needle))),
+            check(
+                &mut d,
+                Some(adhoc(tmp.path(), &report_rules("adhoc", &needle))),
+            ),
         ),
         (
             "status",
@@ -364,6 +427,7 @@ fn identity_values_never_reach_the_log_status_or_check() {
 fn a_failing_rule_is_logged_and_notified_once_until_it_clears() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = Paths::under(tmp.path());
+    let rules = register(&paths);
     let needle = marker("evalerr");
     let _child = Spawned::new(&[&needle], None);
     let mut d = daemon(tmp.path());
@@ -372,7 +436,7 @@ fn a_failing_rule_is_logged_and_notified_once_until_it_clears() {
             {{ name = "boom", match = "{needle}", judge = function(p) error("broken judge") end }},
         }} }}"#
     );
-    fs::write(paths.personal_rules(), failing).unwrap();
+    fs::write(&rules, failing).unwrap();
     d.tick();
     d.tick();
     let logged = |home: &Path| {
@@ -385,7 +449,7 @@ fn a_failing_rule_is_logged_and_notified_once_until_it_clears() {
     assert_eq!(notifications(&d).len(), 1);
     assert_eq!(d.status_reply().eval_errors.len(), 1);
 
-    fs::write(paths.personal_rules(), report_rules("boom", &needle)).unwrap();
+    fs::write(&rules, report_rules("boom", &needle)).unwrap();
     d.tick();
     assert!(d.status_reply().eval_errors.is_empty());
 }
@@ -394,11 +458,12 @@ fn a_failing_rule_is_logged_and_notified_once_until_it_clears() {
 fn keep_protects_a_running_process() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = Paths::under(tmp.path());
+    let rules = register(&paths);
     let needle = marker("keep");
     let child = Spawned::new(&[&needle], None);
     let mut d = daemon(tmp.path());
     fs::write(
-        paths.personal_rules(),
+        &rules,
         format!(
             r#"return {{ api = 1, rules = {{
                 {{ name = "k", match = "{needle}", when = "always", quarantine = "1h" }},
@@ -408,10 +473,7 @@ fn keep_protects_a_running_process() {
     .unwrap();
     d.tick();
     let state = |d: &mut Daemon| {
-        let Response::Check(check) = d.handle(Request::Check {
-            repo_path: None,
-            rules: None,
-        }) else {
+        let Response::Check(check) = d.handle(Request::Check { file: None }) else {
             panic!("check failed");
         };
         let e = check
@@ -430,16 +492,35 @@ fn keep_protects_a_running_process() {
 }
 
 #[test]
-fn check_refuses_an_unregistered_repo() {
+fn check_of_a_file_loads_its_data_and_reports_a_file_that_does_not_load() {
     let tmp = tempfile::tempdir().unwrap();
-    let repo = tmp.path().join("repo");
-    fs::create_dir_all(repo.join(".git")).unwrap();
+    let needle = marker("checkdata");
+    let child = Spawned::new(&[&needle], None);
     let mut d = daemon(tmp.path());
     d.tick();
-    let reply = d.handle(Request::Check {
-        repo_path: Some(repo.display().to_string()),
-        rules: None,
-    });
+    let file = adhoc(
+        tmp.path(),
+        &format!(
+            r#"return {{ api = 1, rules = {{
+                {{ name = data.name, match = "{needle}", judge = function(p) return "report" end }},
+            }} }}"#
+        ),
+    );
+    fs::write(tmp.path().join("adhoc.json"), r#"{ "name": "checked" }"#).unwrap();
+    let Response::Check(reply) = d.handle(Request::Check {
+        file: Some(file.clone()),
+    }) else {
+        panic!("check failed");
+    };
+    let explained = reply
+        .explanations
+        .iter()
+        .find(|e| e.pid == child.pid())
+        .unwrap();
+    assert_eq!(explained.rule, "checked");
+
+    fs::write(tmp.path().join("adhoc.json"), "nope").unwrap();
+    let reply = d.handle(Request::Check { file: Some(file) });
     assert!(matches!(reply, Response::Error { .. }), "{reply:?}");
 }
 
@@ -447,11 +528,12 @@ fn check_refuses_an_unregistered_repo() {
 fn an_enforced_kill_is_tracked_in_flight_and_its_report_logged() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = Paths::under(tmp.path());
+    let rules = register(&paths);
     let needle = marker("kill");
     let mut child = Spawned::new(&[&needle], None);
     let mut d = daemon(tmp.path());
     fs::write(
-        paths.personal_rules(),
+        &rules,
         format!(
             r#"return {{ api = 1, rules = {{
                 {{ name = "kill-it", match = "{needle}", when = "always", quarantine = "0s",
@@ -500,6 +582,7 @@ fn an_enforced_kill_is_tracked_in_flight_and_its_report_logged() {
 fn without_the_bundle_a_broken_rules_file_still_reaches_the_log_and_status_without_stalling() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = Paths::under(tmp.path());
+    let rules = register(&paths);
     // The system notifier, as the LaunchAgent runs it; the test binary is not in Leukocyte.app.
     let mut d = Daemon::new(
         paths.clone(),
@@ -507,16 +590,12 @@ fn without_the_bundle_a_broken_rules_file_still_reaches_the_log_and_status_witho
         Watches::none(),
     )
     .unwrap();
-    fs::write(
-        paths.personal_rules(),
-        "return { api = 1, rules = { { name = 1 } } }",
-    )
-    .unwrap();
+    fs::write(&rules, "return { api = 1, rules = { { name = 1 } } }").unwrap();
     let started = Instant::now();
     d.tick();
     assert!(started.elapsed() < Duration::from_secs(5));
     let status = d.status_reply();
-    assert!(status.personal.error.is_some(), "{status:?}");
+    assert!(status.rules[0].error.is_some(), "{status:?}");
     assert_eq!(
         status.notifications,
         Some(NotifyState::Unavailable(

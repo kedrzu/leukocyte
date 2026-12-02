@@ -7,20 +7,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::facts::ProcKey;
 use crate::facts::idle::{self, Activity};
 use crate::facts::origin::{self, OriginKind, OriginRecord};
-use crate::facts::repo::{RepoId, Repos, Resolver};
 use crate::facts::table::{Process, ProcessTable};
 use crate::platform::Usage;
 
 /// Remembers every live process from scan to scan. Memory only: a restart starts empty, and
 /// every process then present is first seen again.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct FactStore {
-    repos: Repos,
     tracked: HashMap<ProcKey, Tracked>,
     last_scan: Option<SystemTime>,
-    /// The registered repos changed: the next update attributes again the processes that
-    /// have no repo.
-    reattribute: bool,
 }
 
 /// What is remembered about one process.
@@ -31,38 +26,19 @@ struct Tracked {
     /// When its subtree last did work.
     last_active: SystemTime,
     origin: Option<OriginRecord>,
-    /// Resolved once, at first sight: a deleted worktree does not lose it.
-    repo: Option<RepoId>,
 }
 
 impl FactStore {
-    pub fn new(repos: Repos) -> Self {
-        Self {
-            repos,
-            tracked: HashMap::new(),
-            last_scan: None,
-            reattribute: false,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Replaces the registered repos. The next [`update`](Self::update) attributes the tracked
-    /// processes without a repo again, so a newly registered repo gets its running processes;
-    /// a process keeps a repo it already has.
-    pub fn set_repos(&mut self, repos: Repos) {
-        self.repos = repos;
-        self.reattribute = true;
-    }
-
-    /// Takes in a new snapshot: forgets processes that are gone, records origin and repo of
-    /// the new ones, and updates idle and CPU of all.
+    /// Takes in a new snapshot: forgets processes that are gone, records the origin of the
+    /// new ones, and updates idle and CPU of all.
     pub fn update(&mut self, table: &ProcessTable) {
         let now = table.taken_at();
         let interval = self.last_scan.and_then(|t| now.duration_since(t).ok());
         self.tracked.retain(|key, _| table.get(*key).is_some());
-        let mut resolver = Resolver::default();
-        if std::mem::take(&mut self.reattribute) {
-            self.reattribute_unattributed(table, &mut resolver);
-        }
 
         let mut new: Vec<&Process> = table
             .iter()
@@ -71,7 +47,7 @@ impl FactStore {
         // Parents before children, so a child inherits from a parent already recorded.
         new.sort_unstable_by_key(|p| (p.key().start, p.key().pid));
         for process in &new {
-            let tracked = self.first_sight(table, process, &mut resolver, now);
+            let tracked = self.first_sight(table, process, now);
             self.tracked.insert(process.key(), tracked);
         }
         let new: HashSet<ProcKey> = new.iter().map(|p| p.key()).collect();
@@ -109,59 +85,15 @@ impl FactStore {
         self.last_scan = Some(now);
     }
 
-    fn first_sight(
-        &self,
-        table: &ProcessTable,
-        process: &Process,
-        resolver: &mut Resolver,
-        now: SystemTime,
-    ) -> Tracked {
+    fn first_sight(&self, table: &ProcessTable, process: &Process, now: SystemTime) -> Tracked {
         let origin = origin::first_sight(table, process, |key| {
             self.tracked.get(&key).and_then(|t| t.origin)
         });
-        let repo = self.attribute(process, origin, resolver);
         Tracked {
             usage: None,
             cpu: None,
             last_active: now,
             origin,
-            repo,
-        }
-    }
-
-    /// The repo of `process`: its cwd's, else its parent's, else its origin's.
-    fn attribute(
-        &self,
-        process: &Process,
-        origin: Option<OriginRecord>,
-        resolver: &mut Resolver,
-    ) -> Option<RepoId> {
-        let inherited = || {
-            let parent = process.parent().and_then(|key| self.tracked.get(&key));
-            let from_origin = origin.and_then(|o| self.tracked.get(&o.origin));
-            parent
-                .and_then(|t| t.repo.clone())
-                .or_else(|| from_origin.and_then(|t| t.repo.clone()))
-        };
-        process
-            .cwd()
-            .and_then(|cwd| resolver.resolve(&self.repos, cwd))
-            .or_else(inherited)
-    }
-
-    /// Attributes again every tracked process without a repo, parents before children.
-    fn reattribute_unattributed(&mut self, table: &ProcessTable, resolver: &mut Resolver) {
-        let mut pending: Vec<&Process> = table
-            .iter()
-            .filter(|p| self.tracked.get(&p.key()).is_some_and(|t| t.repo.is_none()))
-            .collect();
-        pending.sort_unstable_by_key(|p| (p.key().start, p.key().pid));
-        for process in pending {
-            let origin = self.tracked.get(&process.key()).and_then(|t| t.origin);
-            let repo = self.attribute(process, origin, resolver);
-            if let Some(tracked) = self.tracked.get_mut(&process.key()) {
-                tracked.repo = repo;
-            }
         }
     }
 
@@ -192,7 +124,6 @@ pub struct ProcFacts {
     /// Whether the leader of its session is still running.
     pub session_alive: Option<bool>,
     pub origin: OriginFacts,
-    pub repo: Option<RepoId>,
     pub age: Duration,
 }
 
@@ -225,25 +156,24 @@ impl<'a> FactView<'a> {
                 kind: tracked.origin.map(|o| o.kind),
                 alive: tracked.origin.map(|o| self.table.get(o.origin).is_some()),
             },
-            repo: tracked.repo.clone(),
             // A process that started while the snapshot was being taken is zero seconds old.
             age: now.duration_since(started).unwrap_or_default(),
         })
     }
 
-    /// How many live processes with the same executable and argv, in the same repo, started
-    /// after this one. `None` when its argv or repo is unknown. Reads argv of the candidates,
-    /// so it is computed only when asked.
+    /// How many live processes with the same executable and argv started after this one,
+    /// wherever they run (a rule that cares compares `cwd` in its `judge`). `None` when its
+    /// argv is unknown. Reads argv of the candidates, so it is computed only when asked.
     pub fn newer_twins(&self, key: ProcKey) -> Option<usize> {
         let process = self.table.get(key)?;
-        let repo = self.store.tracked.get(&key)?.repo.as_ref()?;
+        self.store.tracked.get(&key)?;
         let cmdline = process.cmdline()?;
         let twins = self
             .store
             .tracked
-            .iter()
-            .filter(|(other, t)| other.start > key.start && t.repo.as_ref() == Some(repo))
-            .filter_map(|(other, _)| self.table.get(*other)?.cmdline())
+            .keys()
+            .filter(|other| other.start > key.start)
+            .filter_map(|other| self.table.get(*other)?.cmdline())
             .filter(|other| other.exe == cmdline.exe && other.argv == cmdline.argv)
             .count();
         Some(twins)
@@ -280,7 +210,7 @@ impl<'a> FactView<'a> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use super::*;
     use crate::facts::table::SyntheticProcess;
@@ -406,21 +336,9 @@ mod tests {
         alive: None,
     };
 
-    /// A temp dir holding a git checkout (a bare `.git` directory is enough for attribution).
-    fn repo_dir() -> (tempfile::TempDir, PathBuf, Repos, RepoId) {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap().join("repo");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        let mut repos = Repos::default();
-        let id = repos.register(&root).unwrap();
-        (tmp, root, repos, id)
-    }
-
     #[test]
     fn origin_recorded_with_the_chain_intact_survives_reparenting() {
-        let (_tmp, root, repos, id) = repo_dir();
-        let mut store = FactStore::new(repos);
+        let mut store = FactStore::new();
         let agent = || proc(10, 10, 1, "claude");
         let t = scan(
             &mut store,
@@ -429,7 +347,7 @@ mod tests {
                 launchd(),
                 agent(),
                 proc(11, 11, 10, "npx"),
-                proc(12, 12, 11, "agent-browser").cwd(&root.join("src")),
+                proc(12, 12, 11, "agent-browser"),
             ],
         );
         assert_eq!(facts(&store, &t, 12).origin, agent_origin(true));
@@ -440,17 +358,15 @@ mod tests {
         let f = facts(&store, &t, 12);
         assert!(f.orphan);
         assert_eq!(f.origin, agent_origin(true));
-        assert_eq!(f.repo, Some(id.clone()));
 
         let t = scan(&mut store, 110, vec![launchd(), reparented()]);
         let f = facts(&store, &t, 12);
         assert_eq!(f.origin, agent_origin(false));
-        assert_eq!(f.repo, Some(id));
     }
 
     #[test]
     fn a_child_of_a_reparented_process_inherits_its_origin() {
-        let mut store = FactStore::new(Repos::default());
+        let mut store = FactStore::new();
         let agent = || proc(10, 10, 1, "claude");
         scan(
             &mut store,
@@ -477,7 +393,7 @@ mod tests {
 
     #[test]
     fn origin_is_unknown_without_a_record_never_dead() {
-        let mut store = FactStore::new(Repos::default());
+        let mut store = FactStore::new();
         let t = scan(
             &mut store,
             100,
@@ -499,7 +415,7 @@ mod tests {
 
     #[test]
     fn claude_pid_is_accepted_only_for_an_older_process() {
-        let mut store = FactStore::new(Repos::default());
+        let mut store = FactStore::new();
         let t = scan(
             &mut store,
             100,
@@ -518,7 +434,7 @@ mod tests {
 
     #[test]
     fn paseo_agent_id_names_the_older_agent_carrying_it() {
-        let mut store = FactStore::new(Repos::default());
+        let mut store = FactStore::new();
         let t = scan(
             &mut store,
             100,
@@ -546,7 +462,7 @@ mod tests {
     /// nor the facts handed to the rules carry them.
     #[test]
     fn identity_values_never_leave_the_store() {
-        let mut store = FactStore::new(Repos::default());
+        let mut store = FactStore::new();
         let t = scan(
             &mut store,
             100,
@@ -575,7 +491,7 @@ mod tests {
 
     #[test]
     fn the_terminal_origin_is_the_topmost_tty_holder_not_the_nearest() {
-        let mut store = FactStore::new(Repos::default());
+        let mut store = FactStore::new();
         let t = scan(
             &mut store,
             100,
@@ -602,7 +518,7 @@ mod tests {
 
     #[test]
     fn anchors_are_agents_and_terminal_origins_not_their_descendants() {
-        let mut store = FactStore::new(Repos::default());
+        let mut store = FactStore::new();
         let t = scan(
             &mut store,
             100,
@@ -634,7 +550,7 @@ mod tests {
 
     #[test]
     fn an_agent_anywhere_in_the_chain_beats_a_terminal() {
-        let mut store = FactStore::new(Repos::default());
+        let mut store = FactStore::new();
         scan(
             &mut store,
             100,
@@ -657,7 +573,7 @@ mod tests {
 
     #[test]
     fn idle_is_the_subtree_idle_and_resets_on_any_member_work() {
-        let mut store = FactStore::new(Repos::default());
+        let mut store = FactStore::new();
         let tree = |parent_ms, child_ms| {
             vec![
                 launchd(),
@@ -698,7 +614,7 @@ mod tests {
 
     #[test]
     fn a_reused_pid_is_seen_anew_and_records_of_gone_processes_are_dropped() {
-        let mut store = FactStore::new(Repos::default());
+        let mut store = FactStore::new();
         scan(&mut store, 100, vec![launchd(), proc(80, 80, 1, "x")]);
         let t = scan(&mut store, 105, vec![launchd(), proc(80, 80, 1, "x")]);
         assert_eq!(facts(&store, &t, 80).idle, Duration::from_secs(5));
@@ -711,72 +627,23 @@ mod tests {
     }
 
     #[test]
-    fn a_child_inherits_the_repo_when_its_own_cwd_does_not_resolve() {
-        let (tmp, root, repos, id) = repo_dir();
-        let outside = tmp.path().join("elsewhere");
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::create_dir_all(outside.join("other/.git")).unwrap();
-        let mut store = FactStore::new(repos);
-        let t = scan(
-            &mut store,
-            100,
-            vec![
-                launchd(),
-                proc(90, 90, 1, "claude").cwd(&root),
-                proc(91, 91, 90, "node").cwd(&outside),
-                proc(92, 92, 91, "chrome"),
-                // An unregistered checkout is no attribution: it inherits.
-                proc(93, 93, 90, "git").cwd(&outside.join("other")),
-            ],
-        );
-        for pid in [90, 91, 92, 93] {
-            assert_eq!(facts(&store, &t, pid).repo, Some(id.clone()), "pid {pid}");
-        }
-    }
-
-    #[test]
-    fn a_repo_registered_later_gets_its_running_processes() {
-        let (_tmp, root, repos, id) = repo_dir();
-        let mut store = FactStore::new(Repos::default());
-        let procs = || {
-            vec![
-                launchd(),
-                proc(70, 70, 1, "node").cwd(&root),
-                proc(71, 71, 70, "chrome").cwd(Path::new("/")),
-            ]
-        };
-        let t = scan(&mut store, 100, procs());
-        assert_eq!(facts(&store, &t, 70).repo, None);
-        store.set_repos(repos);
-        let t = scan(&mut store, 105, procs());
-        assert_eq!(facts(&store, &t, 70).repo, Some(id.clone()));
-        assert_eq!(facts(&store, &t, 71).repo, Some(id));
-    }
-
-    #[test]
-    fn newer_twins_counts_later_identical_processes_in_the_same_repo() {
-        let (tmp, root, repos, _) = repo_dir();
-        let other = tmp.path().canonicalize().unwrap().join("other");
-        std::fs::create_dir_all(other.join(".git")).unwrap();
-        let mut repos = repos;
-        repos.register(&other).unwrap();
-        let mut store = FactStore::new(repos);
-        let dev = |pid, start, dir: &Path| {
+    fn newer_twins_counts_later_identical_processes_anywhere() {
+        let mut store = FactStore::new();
+        let dev = |pid, start, dir: &str| {
             proc(pid, start, 1, "node")
                 .argv(&["node", "nuxt", "dev"])
-                .cwd(dir)
+                .cwd(Path::new(dir))
         };
         let t = scan(
             &mut store,
             100,
             vec![
                 launchd(),
-                dev(201, 10, &root),
-                dev(202, 20, &root),
-                dev(203, 30, &root),
-                dev(204, 40, &other),
-                dev(205, 50, &root).argv(&["node", "nuxt", "build"]),
-                dev(206, 60, Path::new("/")),
+                dev(201, 10, "/a"),
+                dev(202, 20, "/a"),
+                dev(203, 30, "/b"),
+                dev(204, 40, "/a").argv(&["node", "nuxt", "build"]),
+                proc(205, 50, 1, "node"),
             ],
         );
         let view = store.view(&t);
@@ -784,13 +651,11 @@ mod tests {
         assert_eq!(view.newer_twins(key(202, 20)), Some(1));
         assert_eq!(view.newer_twins(key(203, 30)), Some(0));
         assert_eq!(view.newer_twins(key(204, 40)), Some(0));
-        // No repo: unknown.
-        assert_eq!(view.newer_twins(key(206, 60)), None);
     }
 
     #[test]
     fn session_alive_follows_the_session_leader() {
-        let mut store = FactStore::new(Repos::default());
+        let mut store = FactStore::new();
         let t = scan(
             &mut store,
             100,

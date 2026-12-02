@@ -1,6 +1,6 @@
 //! The engine: turns the rules' verdicts on one scan into actions.
 //!
-//! Per scan it prefilters every rule over the processes in its scope, evaluates the hits, merges
+//! Per scan it prefilters every rule over every process, evaluates the hits, merges
 //! the verdicts of each process (protect > kill > report), folds kills into process trees that
 //! stop at origin anchors and are vetoed by a protect on any member, downgrades kills that may not
 //! be enforced, holds every kill in quarantine and caps the kills of one scan with a fuse.
@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
-use crate::facts::{FactView, ProcFacts, ProcKey, RepoId};
+use crate::facts::{FactView, ProcFacts, ProcKey};
 use crate::platform;
 use crate::rules::{EvalError, Rule, RuleSet, Signal, Verdict, When, command_line};
 use merge::{Decision, KillPick};
@@ -36,28 +36,14 @@ pub enum Mode {
     Enforce,
 }
 
-/// Which processes a rule source judges.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Scope {
-    /// A registered repo's rules file: only processes attributed to that repo.
-    Repo(RepoId),
-    /// The user's personal rules file: every process.
-    Personal,
-}
-
-/// A loaded rules file and the processes it judges.
-#[derive(Debug, Clone, Copy)]
-pub struct Source<'a> {
-    pub scope: &'a Scope,
-    pub rules: &'a RuleSet,
-}
-
 /// Everything one scan is judged on.
 #[derive(Debug, Clone, Copy)]
 pub struct ScanInput<'a> {
     /// The facts of the scan; its table is the scan's snapshot.
     pub view: FactView<'a>,
-    pub sources: &'a [Source<'a>],
+    /// The loaded rules files. Each judges every process: a file narrows its own scope in
+    /// its rules (`p.cwd` against paths from its `data`).
+    pub sources: &'a [&'a RuleSet],
     pub mode: Mode,
     /// Processes the owner chose to keep: treated as protected.
     pub keep: &'a HashSet<ProcKey>,
@@ -265,6 +251,8 @@ pub enum NoVerdictWhy {
     WhenNotMet(When),
     /// The subtree has not been idle long enough.
     IdleBelow { idle: Duration, need: Duration },
+    /// The `judge` returned `false`: the process is not the rule's business.
+    JudgeDeclined,
     /// The evaluation failed.
     EvalError(String),
     /// The daemon has no facts about the process yet, or its command line changed.
@@ -348,7 +336,7 @@ impl Engine {
 
     /// Explains where every process some rule matched stands, through the same pipeline as
     /// [`scan`](Self::scan) but without touching the quarantine clocks or the fuse. The
-    /// sources may include a rules file that is not registered yet, scoped to a repo.
+    /// sources may include a rules file that is not registered yet.
     pub fn explain(&self, input: &ScanInput<'_>) -> (Vec<Explanation>, Vec<SourceEvalError>) {
         let run = self.run(input);
         let explanations = run
@@ -431,9 +419,8 @@ impl Judged<'_> {
     }
 }
 
-/// Prefilters and evaluates every rule over the processes in its scope. A process with a kill
-/// in flight, of another user, pid 0 or 1, or without facts is not judged. The command line
-/// is built only for a process some source scopes.
+/// Prefilters and evaluates every rule over every process. A process with a kill in flight,
+/// of another user, pid 0 or 1, or without facts is not judged.
 fn judge<'a>(
     input: &ScanInput<'a>,
     own: Own,
@@ -449,7 +436,9 @@ fn judge<'a>(
         let Some(facts) = view.facts(key) else {
             continue;
         };
-        let mut cmd: Option<Option<String>> = None;
+        let Some(cmd) = process.cmdline().map(command_line) else {
+            continue;
+        };
         let mut candidate = Candidate {
             key,
             matched: Vec::new(),
@@ -457,26 +446,16 @@ fn judge<'a>(
             no_verdict: None,
         };
         for source in input.sources {
-            let in_scope = match source.scope {
-                Scope::Personal => true,
-                Scope::Repo(repo) => facts.repo.as_ref() == Some(repo),
-            };
-            if !in_scope {
-                continue;
-            }
-            let Some(cmd) = cmd.get_or_insert_with(|| process.cmdline().map(command_line)) else {
-                break;
-            };
-            for (idx, rule) in source.rules.rules().iter().enumerate() {
-                if !rule.matcher.is_match(cmd) {
+            for (idx, rule) in source.rules().iter().enumerate() {
+                if !rule.matcher.is_match(&cmd) {
                     continue;
                 }
                 let at = RuleRef {
-                    source: source.rules.name().to_owned(),
+                    source: source.name().to_owned(),
                     rule: rule.name.clone(),
                 };
                 candidate.matched.push(at.clone());
-                match source.rules.evaluate(idx, view, key) {
+                match source.evaluate(idx, view, key) {
                     Ok(Some(verdict)) => candidate.verdicts.push(Judged { at, rule, verdict }),
                     Ok(None) => {
                         candidate
@@ -487,7 +466,7 @@ fn judge<'a>(
                         let why = NoVerdictWhy::EvalError(error.message.clone());
                         candidate.no_verdict.get_or_insert((at, why));
                         errors.push(SourceEvalError {
-                            source: source.rules.name().to_owned(),
+                            source: source.name().to_owned(),
                             key,
                             error,
                         });
@@ -512,6 +491,8 @@ fn why_none(rule: &Rule, facts: &ProcFacts) -> NoVerdictWhy {
             idle: facts.idle,
             need,
         },
+        // The declarative part held, so only the judge can have taken the verdict away.
+        _ if rule.has_judge() => NoVerdictWhy::JudgeDeclined,
         _ => NoVerdictWhy::FactsUnknown,
     }
 }
