@@ -30,14 +30,12 @@ const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 #[serde(tag = "request", rename_all = "snake_case")]
 pub enum Request {
     Status,
-    /// Explains where the processes matched by rules stand. With `rules`, that text is
-    /// evaluated as a rules file scoped to `repo_path` (every process without one); without
-    /// it, the registered rules of `repo_path`, or all of them.
+    /// Explains where the processes matched by rules stand: by the rules file at `file` (an
+    /// absolute path, loaded with its data file, registered or not), or by every registered
+    /// one.
     Check {
         #[serde(default)]
-        repo_path: Option<String>,
-        #[serde(default)]
-        rules: Option<String>,
+        file: Option<String>,
     },
     /// Keeps the running process `pid` (until it exits or the daemon restarts).
     Keep {
@@ -74,8 +72,8 @@ pub struct StatusReply {
     pub mode: ConfigMode,
     /// Why `config.toml` was rejected; the previous config stays in force.
     pub config_error: Option<String>,
-    pub repos: Vec<RepoStatus>,
-    pub personal: SourceStatus,
+    /// The registered rules files, in the order of `config.toml`.
+    pub rules: Vec<SourceStatus>,
     pub last_scan: Option<ScanStatus>,
     pub in_flight: Vec<InFlightStatus>,
     /// The last time the fuse tripped.
@@ -87,19 +85,13 @@ pub struct StatusReply {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct RepoStatus {
-    /// As written in `config.toml`.
-    pub path: String,
-    /// Why the path could not be registered (not a git checkout, missing).
-    pub register_error: Option<String>,
-    pub rules: SourceStatus,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SourceStatus {
     pub file: String,
     /// Whether rules from the file are in force (the last version that loaded).
     pub loaded: bool,
+    /// Whether the rules in force were loaded with a data file.
+    #[serde(default)]
+    pub data: bool,
     pub rule_count: usize,
     /// Why the current version of the file did not load.
     pub error: Option<String>,
@@ -272,13 +264,7 @@ mod tests {
         let r: Request = serde_json::from_str(r#"{"request":"status"}"#).unwrap();
         assert_eq!(r, Request::Status);
         let r: Request = serde_json::from_str(r#"{"request":"check"}"#).unwrap();
-        assert_eq!(
-            r,
-            Request::Check {
-                repo_path: None,
-                rules: None
-            }
-        );
+        assert_eq!(r, Request::Check { file: None });
         let r: Request = serde_json::from_str(r#"{"request":"mode","mode":"enforce"}"#).unwrap();
         assert_eq!(
             r,

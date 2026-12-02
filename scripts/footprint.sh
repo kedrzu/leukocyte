@@ -3,8 +3,8 @@
 #
 #   scripts/footprint.sh <pid> [minutes]    a running daemon
 #   scripts/footprint.sh --spawn [minutes]  a release build started for the run, under a temp
-#                                           LEUKOCYTE_HOME with examples/personal-rules.lua as
-#                                           its personal rules, in observe mode; stopped after
+#                                           LEUKOCYTE_HOME with examples/global-rules.lua as
+#                                           its only rules file, in observe mode; stopped after
 #
 # Minutes default to 10. Per sample: RSS (`ps`; counts shared clean library pages),
 # phys_footprint (`footprint`; the dirty memory the process owns, what Activity Monitor shows
@@ -38,7 +38,8 @@ if [[ "$target" == "--spawn" ]]; then
   cargo build --release --quiet
   spawned_home="$(mktemp -d)"
   mkdir -p "$spawned_home/config"
-  cp examples/personal-rules.lua "$spawned_home/config/rules.lua"
+  cp examples/global-rules.lua "$spawned_home/config/rules.lua"
+  LEUKOCYTE_HOME="$spawned_home" target/release/leukocyte add "$spawned_home/config/rules.lua" >/dev/null
   LEUKOCYTE_HOME="$spawned_home" target/release/leukocyte daemon \
     >"$spawned_home/daemon.log" 2>&1 &
   pid=$!

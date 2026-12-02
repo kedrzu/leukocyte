@@ -19,8 +19,9 @@ pub fn mode_name(mode: ConfigMode) -> &'static str {
 fn source_state(s: &SourceStatus) -> String {
     let rules = |n: usize| format!("{n} rule{}", if n == 1 { "" } else { "s" });
     match (&s.error, s.loaded) {
+        (None, true) if s.data => format!("{} loaded, with data", rules(s.rule_count)),
         (None, true) => format!("{} loaded", rules(s.rule_count)),
-        (None, false) => "no rules file".to_owned(),
+        (None, false) => "missing: no rules from it".to_owned(),
         (Some(e), true) => format!(
             "{} in force, but the file now fails to load: {e}",
             rules(s.rule_count)
@@ -58,24 +59,14 @@ pub fn status(s: &StatusReply) -> String {
             out.push('\n');
         }
     }
-    if s.repos.is_empty() {
-        out.push_str("repos:    none (leukocyte add <repo>)\n");
+    if s.rules.is_empty() {
+        out.push_str("rules:    none (leukocyte add <path/to/rules.lua>)\n");
     } else {
-        out.push_str("repos:\n");
-        for repo in &s.repos {
-            let state = match &repo.register_error {
-                Some(e) => format!("cannot be registered: {e}"),
-                None => source_state(&repo.rules),
-            };
-            let _ = writeln!(out, "  {}: {state}", repo.path);
+        out.push_str("rules:\n");
+        for file in &s.rules {
+            let _ = writeln!(out, "  {}: {}", file.file, source_state(file));
         }
     }
-    let _ = writeln!(
-        out,
-        "personal: {} ({})",
-        source_state(&s.personal),
-        s.personal.file
-    );
     if s.in_flight.is_empty() {
         out.push_str("kills in flight: none\n");
     } else {
@@ -223,7 +214,7 @@ pub fn log_line(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::ipc::{CheckEvalError, RepoStatus};
+    use crate::daemon::ipc::CheckEvalError;
 
     fn explanation(state: &str, detail: Option<&str>) -> ExplanationReply {
         ExplanationReply {
@@ -310,32 +301,30 @@ mod tests {
 
     #[test]
     fn status_shows_every_source_state() {
-        let broken = SourceStatus {
-            file: "f".to_owned(),
-            loaded: true,
+        let file = |name: &str, loaded, data, error: Option<&str>| SourceStatus {
+            file: name.to_owned(),
+            loaded,
+            data,
             rule_count: 2,
-            error: Some("bad".to_owned()),
+            error: error.map(str::to_owned),
         };
         let text = status(&StatusReply {
-            repos: vec![
-                RepoStatus {
-                    path: "/a".to_owned(),
-                    register_error: None,
-                    rules: broken,
-                },
-                RepoStatus {
-                    path: "/b".to_owned(),
-                    register_error: Some("no .git".to_owned()),
-                    rules: SourceStatus::default(),
-                },
+            rules: vec![
+                file("/a.lua", true, false, Some("bad")),
+                file("/b.lua", false, false, None),
+                file("/c.lua", true, true, None),
+                file("/d.lua", false, false, Some("invalid JSON")),
             ],
             ..StatusReply::default()
         });
         assert!(text.contains("mode: observe"));
-        assert!(text.contains("/a: 2 rules in force, but the file now fails to load: bad"));
-        assert!(text.contains("/b: cannot be registered: no .git"));
+        assert!(text.contains("/a.lua: 2 rules in force, but the file now fails to load: bad"));
+        assert!(text.contains("/b.lua: missing: no rules from it"));
+        assert!(text.contains("/c.lua: 2 rules loaded, with data"));
+        assert!(text.contains("/d.lua: not loaded: invalid JSON"));
         assert!(text.contains("scan:     none yet"));
-        assert!(text.contains("personal: no rules file"));
+        let none = status(&StatusReply::default());
+        assert!(none.contains("rules:    none (leukocyte add <path/to/rules.lua>)"));
     }
 
     #[test]

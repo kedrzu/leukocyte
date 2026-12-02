@@ -33,9 +33,16 @@ const REMOVED_GLOBALS: [&str; 10] = [
     "print",
 ];
 
-/// A fresh sandboxed state. `deadline` is checked by the interrupt: when it is set and has
-/// passed, the running Lua code fails.
-pub(super) fn new_state(deadline: &Rc<Cell<Option<Instant>>>) -> mlua::Result<Lua> {
+/// The global a rules file reads its data file through.
+pub(super) const DATA_GLOBAL: &str = "data";
+
+/// A fresh sandboxed state with `data` as the read-only global [`DATA_GLOBAL`] (an empty table
+/// without one). `deadline` is checked by the interrupt: when it is set and has passed, the
+/// running Lua code fails.
+pub(super) fn new_state(
+    deadline: &Rc<Cell<Option<Instant>>>,
+    data: Option<&serde_json::Value>,
+) -> mlua::Result<Lua> {
     // Pure libraries only: no `os`, `debug`, `coroutine`, `buffer`.
     let libs = StdLib::STRING | StdLib::TABLE | StdLib::MATH | StdLib::UTF8 | StdLib::BIT;
     let lua = Lua::new_with(libs, LuaOptions::default())?;
@@ -43,6 +50,11 @@ pub(super) fn new_state(deadline: &Rc<Cell<Option<Instant>>>) -> mlua::Result<Lu
     for name in REMOVED_GLOBALS {
         globals.raw_set(name, Value::Nil)?;
     }
+    let data = match data {
+        Some(data) => json_value(&lua, data)?,
+        None => Value::Table(frozen(lua.create_table()?)),
+    };
+    globals.raw_set(DATA_GLOBAL, data)?;
     // Read-only globals and libraries; writes go to a per-script environment.
     lua.sandbox(true)?;
     let deadline = Rc::clone(deadline);
@@ -52,6 +64,41 @@ pub(super) fn new_state(deadline: &Rc<Cell<Option<Instant>>>) -> mlua::Result<Lu
     });
     lua.set_memory_limit(MEMORY_LIMIT)?;
     Ok(lua)
+}
+
+/// A JSON value as a Lua value, every table read-only. `null` is `nil`: a key holding it is
+/// absent, and a list holding it has a hole.
+fn json_value(lua: &Lua, value: &serde_json::Value) -> mlua::Result<Value> {
+    use serde_json::Value as Json;
+    Ok(match value {
+        Json::Null => Value::Nil,
+        Json::Bool(b) => Value::Boolean(*b),
+        // Luau numbers are doubles.
+        Json::Number(n) => Value::Number(
+            n.as_f64()
+                .ok_or_else(|| mlua::Error::runtime(format!("number {n} does not fit a double")))?,
+        ),
+        Json::String(s) => Value::String(lua.create_string(s)?),
+        Json::Array(items) => {
+            let table = lua.create_table_with_capacity(items.len(), 0)?;
+            for (i, item) in items.iter().enumerate() {
+                table.raw_set(i + 1, json_value(lua, item)?)?;
+            }
+            Value::Table(frozen(table))
+        }
+        Json::Object(fields) => {
+            let table = lua.create_table_with_capacity(0, fields.len())?;
+            for (key, item) in fields {
+                table.raw_set(key.as_str(), json_value(lua, item)?)?;
+            }
+            Value::Table(frozen(table))
+        }
+    })
+}
+
+fn frozen(table: Table) -> Table {
+    table.set_readonly(true);
+    table
 }
 
 /// Runs the rules file's chunk as text (bytecode is never loaded: Luau does not verify it).

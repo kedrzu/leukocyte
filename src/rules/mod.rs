@@ -2,7 +2,10 @@
 //! one process.
 //!
 //! Each rules file gets its own sandboxed Luau state ([`load`]). The file format is `api = 1`,
-//! decided in `docs/decisions/rule-api-declarative-rules-with-a-judge-escape-hatch.md`.
+//! decided in `docs/decisions/rule-api-declarative-rules-with-a-judge-escape-hatch.md`. A rules
+//! file may come with a data file, its sibling with the extension `.json` ([`data_path`]), which
+//! its rules read as the read-only global `data`: machine-specific values (paths of checkouts)
+//! stay out of the committed rules.
 
 #![deny(unsafe_code)]
 
@@ -12,7 +15,7 @@ mod schema;
 
 use std::cell::Cell;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -36,8 +39,8 @@ pub const MAX_JUDGE_REASON_CHARS: usize = 200;
 
 /// The rules of one rules file, with the Luau state their `judge`s live in.
 ///
-/// A set is built whole or not at all: [`load`](Self::load) never returns a partial set, and
-/// [`reload`](Self::reload) leaves the set in force when the new text fails.
+/// A set is built whole or not at all: [`load`](Self::load) never returns a partial set, so
+/// the daemon keeps the previous set in force when a new version fails.
 pub struct RuleSet {
     name: String,
     env: Vec<String>,
@@ -95,14 +98,32 @@ impl std::error::Error for EvalError {}
 pub const GUIDE: &str = include_str!("../../docs/writing-rules.md");
 
 impl RuleSet {
-    /// Loads a rules file from its text; `name` names it in errors and Lua tracebacks.
+    /// Loads a rules file from its text, without a data file; `name` names it in errors and Lua
+    /// tracebacks.
     pub fn load(name: &str, source: &[u8]) -> Result<Self, LoadError> {
+        Self::load_with_data(name, source, None)
+    }
+
+    /// Loads a rules file from its text and its data file's: `data` is the data file's name
+    /// and its JSON text. JSON that does not parse fails the whole load, like a broken rules
+    /// file; without a data file `data` is an empty table.
+    pub fn load_with_data(
+        name: &str,
+        source: &[u8],
+        data: Option<(&str, &[u8])>,
+    ) -> Result<Self, LoadError> {
         let error = |message: String| LoadError {
             file: name.to_owned(),
             message,
         };
+        let data = data
+            .map(|(data_name, text)| {
+                serde_json::from_slice::<serde_json::Value>(text)
+                    .map_err(|e| error(format!("{data_name}: invalid JSON: {e}")))
+            })
+            .transpose()?;
         let deadline = Rc::new(Cell::new(None));
-        let lua = load::new_state(&deadline).map_err(|e| error(e.to_string()))?;
+        let lua = load::new_state(&deadline, data.as_ref()).map_err(|e| error(e.to_string()))?;
         deadline.set(Some(Instant::now() + LOAD_BUDGET));
         let returned = load::run_chunk(&lua, name, source);
         deadline.set(None);
@@ -117,21 +138,22 @@ impl RuleSet {
         })
     }
 
-    /// Reads and loads a rules file.
+    /// Reads and loads a rules file and its data file ([`data_path`]), when there is one.
     pub fn load_file(path: &Path) -> Result<Self, LoadError> {
         let name = path.display().to_string();
-        let source = std::fs::read(path).map_err(|e| LoadError {
+        let error = |message: String| LoadError {
             file: name.clone(),
-            message: e.to_string(),
-        })?;
-        Self::load(&name, &source)
-    }
-
-    /// Replaces this set with `source` loaded under the same name. On error the set is left
-    /// as it was, so the previously valid rules stay in force.
-    pub fn reload(&mut self, source: &[u8]) -> Result<(), LoadError> {
-        *self = Self::load(&self.name, source)?;
-        Ok(())
+            message,
+        };
+        let source = std::fs::read(path).map_err(|e| error(e.to_string()))?;
+        let data_file = data_path(path);
+        let data = match std::fs::read(&data_file) {
+            Ok(data) => Some(data),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(error(format!("{}: {e}", data_file.display()))),
+        };
+        let data_name = data_file.display().to_string();
+        Self::load_with_data(&name, &source, data.as_deref().map(|d| (&*data_name, d)))
     }
 
     pub fn name(&self) -> &str {
@@ -186,8 +208,12 @@ impl RuleSet {
         let (verb, judge_reason) = match &rule.judge {
             None => (declarative, None),
             Some(judge) => {
-                let (verb, reason) = self.judge(rule, judge, view, key)?;
-                (verb.or(declarative), reason)
+                let (judgement, reason) = self.judge(rule, judge, view, key)?;
+                match judgement {
+                    Judgement::Keep => (declarative, reason),
+                    Judgement::Decline => (None, reason),
+                    Judgement::Verb(verb) => (Some(verb), reason),
+                }
             }
         };
         Ok(verb.map(|verb| Verdict {
@@ -204,7 +230,7 @@ impl RuleSet {
         judge: &mlua::RegistryKey,
         view: FactView<'_>,
         key: ProcKey,
-    ) -> Result<(Option<Verb>, Option<String>), EvalError> {
+    ) -> Result<(Judgement, Option<String>), EvalError> {
         let error = |message: String| EvalError {
             rule: rule.name.clone(),
             message,
@@ -224,6 +250,24 @@ impl RuleSet {
         let returned = returned.map_err(|e| error(e.to_string()))?;
         judge_result(returned).map_err(error)
     }
+}
+
+/// The data file of the rules file at `rules`: the same path with the extension `.json`
+/// (`rules.lua` → `rules.json`).
+pub fn data_path(rules: &Path) -> PathBuf {
+    rules.with_extension("json")
+}
+
+/// What a `judge` said about the declarative verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Judgement {
+    /// `nil`: the declarative verdict stands.
+    Keep,
+    /// `false`: no verdict, whatever the declarative part says (the process is not this
+    /// rule's business, e.g. outside the checkouts its file covers).
+    Decline,
+    /// A verb, which replaces the declarative verdict.
+    Verb(Verb),
 }
 
 /// Whether the declarative part of `rule` holds.
@@ -251,27 +295,33 @@ fn describe(facts: &ProcFacts) -> String {
     parts.join(" · ")
 }
 
-/// A judge returns nothing, `nil`, or a verb and an optional reason; anything else is garbage.
-fn judge_result(returned: MultiValue) -> Result<(Option<Verb>, Option<String>), String> {
+/// A judge returns nothing, `nil`, `false`, or a verb and an optional reason; anything else is
+/// garbage.
+fn judge_result(returned: MultiValue) -> Result<(Judgement, Option<String>), String> {
     let mut values = returned.into_iter();
     let (verb, reason) = (values.next(), values.next());
     if values.next().is_some() {
         return Err("judge returned more than a verb and a reason".to_owned());
     }
     let verb = match verb.unwrap_or(Value::Nil) {
-        Value::Nil => None,
-        Value::String(s) => Some(s.to_str().ok().and_then(|s| Verb::parse(&s)).ok_or_else(
-            || {
-                format!(
-                    "judge returned verb {:?}; expected \"kill\", \"report\", \"protect\" or nil",
-                    s.to_string_lossy()
-                )
-            },
-        )?),
+        Value::Nil => Judgement::Keep,
+        Value::Boolean(false) => Judgement::Decline,
+        Value::String(s) => Judgement::Verb(
+            s.to_str()
+                .ok()
+                .and_then(|s| Verb::parse(&s))
+                .ok_or_else(|| {
+                    format!(
+                        "judge returned verb {:?}; expected \"kill\", \"report\", \"protect\", \
+                     false or nil",
+                        s.to_string_lossy()
+                    )
+                })?,
+        ),
         other => {
             return Err(format!(
-                "judge returned a value of type {} as its verb; expected a string or nil",
-                other.type_name()
+                "judge returned {} as its verb; expected a string, false or nil",
+                describe_value(&other)
             ));
         }
     };
@@ -285,12 +335,19 @@ fn judge_result(returned: MultiValue) -> Result<(Option<Verb>, Option<String>), 
         ),
         other => {
             return Err(format!(
-                "judge returned a value of type {} as its reason; expected a string or nil",
-                other.type_name()
+                "judge returned {} as its reason; expected a string or nil",
+                describe_value(&other)
             ));
         }
     };
     Ok((verb, reason))
+}
+
+fn describe_value(value: &Value) -> String {
+    match value {
+        Value::Boolean(b) => b.to_string(),
+        other => format!("a value of type {}", other.type_name()),
+    }
 }
 
 #[cfg(test)]

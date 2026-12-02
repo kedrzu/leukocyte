@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::*;
+use crate::facts::FactStore;
 use crate::facts::table::{ProcessTable, SyntheticProcess};
-use crate::facts::{FactStore, Repos};
 use crate::platform::{BaseInfo, Cmdline, Usage};
 
 const EXECUTOR: &str = "/usr/local/bin/node node node_modules/nx/dist/bin/run-executor.js";
@@ -74,10 +74,8 @@ struct World {
 fn world() -> World {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().canonicalize().unwrap().join("repo");
-    std::fs::create_dir_all(repo.join(".git")).unwrap();
-    let mut repos = Repos::default();
-    repos.register(&repo).unwrap();
-    let mut store = FactStore::new(repos);
+    std::fs::create_dir_all(&repo).unwrap();
+    let mut store = FactStore::new();
 
     let in_repo = |mut p: SyntheticProcess| {
         p.cwd = Some(repo.clone());
@@ -334,25 +332,15 @@ fn listing_an_identity_variable_in_env_is_a_load_error() {
     }
 }
 
-/// Must protect: a file that fails leaves the previous valid set in force, and no partial set
-/// ever exists (the second rule's error rejects the first too).
+/// Must protect: no partial set ever exists (the second rule's error rejects the first too).
 #[test]
-fn a_failed_reload_keeps_the_previous_rules() {
-    let mut set = load(r#"return { api = 1, rules = { { name = "old", match = "abcd" } } }"#);
+fn a_file_with_one_bad_rule_does_not_load() {
     let broken = br#"return { api = 1, rules = {
         { name = "new", match = "abcd" },
         { name = "bad", match = "ab" },
     } }"#;
-    let err = set.reload(broken).unwrap_err();
+    let err = RuleSet::load("x", broken).unwrap_err();
     assert!(err.message.contains("rule \"bad\""), "{err}");
-    assert!(RuleSet::load("x", broken).is_err());
-    assert_eq!(set.rules().len(), 1);
-    assert_eq!(set.rules()[0].name, "old");
-
-    set.reload(br#"return { api = 1, rules = { { name = "new", match = "abcd" } } }"#)
-        .unwrap();
-    assert_eq!(set.rules()[0].name, "new");
-    assert_eq!(set.name(), "test.lua");
 }
 
 #[test]
@@ -482,6 +470,7 @@ fn a_judge_returning_garbage_yields_no_verdict() {
     let w = world();
     for body in [
         "return 1",
+        "return true",
         "return 'destroy'",
         "return {}",
         "return p",
@@ -586,11 +575,118 @@ fn a_judge_verb_overrides_and_nil_keeps_the_declarative_verdict() {
 }
 
 #[test]
+fn a_judge_returning_false_declines_whatever_the_declarative_part_says() {
+    let w = world();
+    let decline = judged("", "return false, 'not mine'");
+    assert!(w.eval(&rule(""), 20).unwrap().is_some());
+    assert_eq!(w.eval(&decline, 20).unwrap(), None);
+    assert_eq!(w.eval(&decline, 41).unwrap(), None);
+}
+
+#[test]
 fn a_long_judge_reason_is_cut() {
     let w = world();
     let set = judged("", "return 'kill', string.rep('x', 1000)");
     let reason = w.eval(&set, 20).unwrap().unwrap().judge_reason.unwrap();
     assert_eq!(reason.chars().count(), MAX_JUDGE_REASON_CHARS);
+}
+
+// The data file.
+
+fn load_with_data(source: &str, data: &str) -> Result<RuleSet, LoadError> {
+    RuleSet::load_with_data(
+        "test.lua",
+        source.as_bytes(),
+        Some(("test.json", data.as_bytes())),
+    )
+}
+
+/// A file that scopes itself: its rule judges only processes whose cwd is under a root its data
+/// file lists, and declines every other.
+const SCOPED: &str = r#"
+local function under(path, root)
+  return path == root or string.sub(path, 1, #root + 1) == root .. "/"
+end
+local function in_scope(p)
+  if p.cwd == nil then return false end
+  for _, root in ipairs(data.roots or {}) do
+    if under(p.cwd, root) then return true end
+  end
+  return false
+end
+return { api = 1, rules = {
+  { name = "nx", match = "nx/dist/bin/run-executor.js", when = "orphaned",
+    judge = function(p) if not in_scope(p) then return false end end },
+} }"#;
+
+#[test]
+fn a_rules_file_scopes_itself_by_paths_from_its_data() {
+    let w = world();
+    let roots = |roots: &[&str]| {
+        let set = load_with_data(SCOPED, &serde_json::json!({ "roots": roots }).to_string())
+            .unwrap_or_else(|e| panic!("{e}"));
+        [20, 30, 50].map(|pid| w.eval(&set, pid).unwrap().is_some())
+    };
+    let repo = w.repo.to_str().unwrap();
+    // pid 20 runs in the repo; 30 and 50 have no cwd.
+    assert_eq!(roots(&[repo]), [true, false, false]);
+    let parent = w.repo.parent().unwrap().to_str().unwrap();
+    assert_eq!(roots(&[parent]), [true, false, false]);
+    // A sibling whose name extends the root's is not under it.
+    assert_eq!(roots(&[&repo[..repo.len() - 1]]), [false, false, false]);
+    assert_eq!(roots(&[]), [false, false, false]);
+    // Without a data file `data` is an empty table.
+    let set = load(SCOPED);
+    assert_eq!(w.eval(&set, 20).unwrap(), None);
+}
+
+#[test]
+fn data_is_read_only_and_null_is_nil() {
+    let source = r#"
+        assert(data.n == 1.5 and data.flag == true and data.gone == nil)
+        assert(data.list[1] == "a" and data.list[2] == nil and data.list[3] == "c")
+        assert(data.nested.deep.x == "y")
+        for _, write in ipairs({
+          function() data.n = 2 end,
+          function() data.list[1] = "b" end,
+          function() data.nested.deep.x = "z" end,
+          function() table.insert(data.list, "d") end,
+        }) do
+          assert(not pcall(write), "data is writable")
+        end
+        return { api = 1, rules = {} }"#;
+    let data = r#"{ "n": 1.5, "flag": true, "gone": null, "list": ["a", null, "c"],
+                   "nested": { "deep": { "x": "y" } } }"#;
+    load_with_data(source, data).unwrap_or_else(|e| panic!("{e}"));
+    let empty = "assert(next(data) == nil); assert(not pcall(function() data.x = 1 end))
+                 return { api = 1, rules = {} }";
+    load(empty);
+}
+
+#[test]
+fn invalid_json_in_the_data_file_is_a_load_error() {
+    let err = load_with_data("return { api = 1, rules = {} }", "{ roots: [")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with("test.lua: test.json: invalid JSON"),
+        "{err}"
+    );
+}
+
+#[test]
+fn load_file_reads_the_sibling_data_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rules = tmp.path().join("team.lua");
+    std::fs::write(
+        &rules,
+        r#"assert(data.who == "me"); return { api = 1, rules = {} }"#,
+    )
+    .unwrap();
+    assert!(RuleSet::load_file(&rules).is_err(), "no data file yet");
+    assert_eq!(data_path(&rules), tmp.path().join("team.json"));
+    std::fs::write(tmp.path().join("team.json"), r#"{ "who": "me" }"#).unwrap();
+    RuleSet::load_file(&rules).unwrap_or_else(|e| panic!("{e}"));
 }
 
 // ProcView.
@@ -617,7 +713,6 @@ fn procview_exposes_the_documented_fields() {
         assert(#p.argv == 2 and p.argv[2] == "node_modules/nx/dist/bin/run-executor.js")
         assert(p.cmd == "{EXECUTOR}", p.cmd)
         assert(p.cwd == "{repo}", tostring(p.cwd))
-        assert(p.repo == "{repo}", tostring(p.repo))
         assert(p.age == 1280, tostring(p.age))
         assert(p.idle == 1200, tostring(p.idle))
         assert(p.rss == 4096)
@@ -631,7 +726,7 @@ fn procview_exposes_the_documented_fields() {
         assert(#p.children == 1 and p.children[1].pid == 21)
         assert(p.children[1].parent.pid == 20)
         assert(p.children[1].cmd == "/usr/local/bin/node node worker.js")
-        assert(p.newer_twins == 0, tostring(p.newer_twins))
+        assert(p.newer_twins == 3, tostring(p.newer_twins))
         assert(p.not_a_field == nil and p[1] == nil)
     "#
         ),
@@ -641,7 +736,8 @@ fn procview_exposes_the_documented_fields() {
         30,
         r#"
         assert(p.origin.kind == nil and p.origin.alive == nil)
-        assert(p.repo == nil and p.newer_twins == nil)
+        assert(p.repo == nil, "no repo field")
+        assert(p.newer_twins == 2, tostring(p.newer_twins))
     "#,
     );
     check(
@@ -733,8 +829,8 @@ fn the_guide_and_the_examples_load() {
             include_str!("../../examples/repo-rules.lua"),
         ),
         (
-            "personal-rules.lua",
-            include_str!("../../examples/personal-rules.lua"),
+            "global-rules.lua",
+            include_str!("../../examples/global-rules.lua"),
         ),
     ] {
         if let Err(e) = RuleSet::load(name, source.as_bytes()) {

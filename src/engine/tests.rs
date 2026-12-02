@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::*;
+use crate::facts::FactStore;
 use crate::facts::table::{ProcessTable, SyntheticProcess};
-use crate::facts::{FactStore, Repos};
 use crate::platform::{BaseInfo, Cmdline, Usage};
 
 const UID: u32 = 501;
@@ -74,35 +74,18 @@ fn uid(mut p: SyntheticProcess, uid: u32) -> SyntheticProcess {
     p
 }
 
-/// Two registered repos, `a` and `b`, and the fact store over them.
+/// Two checkouts, `a` and `b` (paths only: nothing reads them), and the fact store.
 struct World {
-    _tmp: tempfile::TempDir,
     a: PathBuf,
     b: PathBuf,
-    scope_a: Scope,
-    scope_b: Scope,
     store: FactStore,
 }
 
 fn world() -> World {
-    let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
-    let mut repos = Repos::default();
-    let mut repo = |name: &str| {
-        let root = base.join(name);
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        let id = repos.register(&root).unwrap();
-        (root, Scope::Repo(id))
-    };
-    let (a, scope_a) = repo("a");
-    let (b, scope_b) = repo("b");
     World {
-        _tmp: tmp,
-        a,
-        b,
-        scope_a,
-        scope_b,
-        store: FactStore::new(repos),
+        a: PathBuf::from("/work/a"),
+        b: PathBuf::from("/work/b"),
+        store: FactStore::new(),
     }
 }
 
@@ -155,7 +138,7 @@ impl Inputs {
         &'a self,
         store: &'a FactStore,
         table: &'a ProcessTable,
-        sources: &'a [Source<'a>],
+        sources: &'a [&'a RuleSet],
     ) -> ScanInput<'a> {
         ScanInput {
             view: store.view(table),
@@ -213,16 +196,7 @@ fn a_protect_on_any_member_of_a_tree_vetoes_the_tree_kill() {
     );
     let repo = rules("repo.lua", &kill("reap", "nx-root"));
     let personal = rules("personal.lua", &protect("busy", "keepme"));
-    let sources = [
-        Source {
-            scope: &w.scope_a,
-            rules: &repo,
-        },
-        Source {
-            scope: &Scope::Personal,
-            rules: &personal,
-        },
-    ];
+    let sources = [&repo, &personal];
     let inputs = Inputs::new();
     let out = Engine::new(OWN).scan(&inputs.input(&w.store, &t, &sources));
     assert_eq!(kills(&out), vec![]);
@@ -263,16 +237,7 @@ fn a_protect_outranks_a_kill_from_another_rule_and_another_source() {
     );
     // Another source protects pid 30.
     let personal = rules("personal.lua", &protect("mine", "root two"));
-    let sources = [
-        Source {
-            scope: &w.scope_a,
-            rules: &repo,
-        },
-        Source {
-            scope: &Scope::Personal,
-            rules: &personal,
-        },
-    ];
+    let sources = [&repo, &personal];
     let inputs = Inputs::new();
     let mut engine = Engine::new(OWN);
     let out = engine.scan(&inputs.input(&w.store, &t, &sources));
@@ -310,10 +275,7 @@ fn a_kept_process_is_never_killed_nor_its_tree() {
         ],
     );
     let personal = rules("personal.lua", &kill("reap", "nx-root"));
-    let sources = [Source {
-        scope: &Scope::Personal,
-        rules: &personal,
-    }];
+    let sources = [&personal];
     let mut inputs = Inputs::new();
     inputs.keep = HashSet::from([key(20, 20), key(31, 31)]);
     let mut engine = Engine::new(OWN);
@@ -335,7 +297,7 @@ fn a_kept_process_is_never_killed_nor_its_tree() {
 }
 
 #[test]
-fn repo_rules_judge_only_their_repo_and_personal_rules_judge_all() {
+fn every_rules_file_judges_every_process_and_a_declining_judge_vetoes_nothing() {
     let mut w = world();
     let t = w.table(
         100,
@@ -346,32 +308,33 @@ fn repo_rules_judge_only_their_repo_and_personal_rules_judge_all() {
             proc(40, 1, "/bin/nx-root nowhere"),
         ],
     );
-    let repo = rules("a.lua", &kill("reap", "nx-root"));
-    let sources = [Source {
-        scope: &w.scope_a,
-        rules: &repo,
-    }];
+    // A file that scopes itself to the checkout its data names, declining every other process.
+    let source = r#"return { api = 1, rules = {
+        { name = "reap", match = "nx-root", when = "always", quarantine = "0s", enforce = true,
+          judge = function(p) if p.cwd ~= data.root then return false end end },
+    } }"#;
+    let data = br#"{ "root": "/work/a" }"#;
+    let scoped = RuleSet::load_with_data("a.lua", source.as_bytes(), Some(("a.json", data)))
+        .unwrap_or_else(|e| panic!("{e}"));
     let inputs = Inputs::new();
-    let out = Engine::new(OWN).scan(&inputs.input(&w.store, &t, &sources));
+    let out = Engine::new(OWN).scan(&inputs.input(&w.store, &t, &[&scoped]));
     assert_eq!(kills(&out), vec![(20, vec![20])]);
-
-    let personal = rules("personal.lua", &kill("reap", "nx-root"));
-    let sources = [Source {
-        scope: &Scope::Personal,
-        rules: &personal,
-    }];
-    let out = Engine::new(OWN).scan(&inputs.input(&w.store, &t, &sources));
+    let (explained, _) = Engine::new(OWN).explain(&inputs.input(&w.store, &t, &[&scoped]));
+    let declined = explained.iter().find(|e| e.key.pid == 30).unwrap();
     assert_eq!(
-        kills(&out),
-        vec![(20, vec![20]), (30, vec![30]), (40, vec![40])]
+        declined.state,
+        CandidateState::NoVerdict {
+            why: NoVerdictWhy::JudgeDeclined
+        }
     );
-    // The scope of repo b is honoured too.
-    let sources = [Source {
-        scope: &w.scope_b,
-        rules: &repo,
-    }];
-    let out = Engine::new(OWN).scan(&inputs.input(&w.store, &t, &sources));
-    assert_eq!(kills(&out), vec![(30, vec![30])]);
+
+    let everywhere = rules("all.lua", &kill("reap", "nx-root"));
+    let all = vec![(20, vec![20]), (30, vec![30]), (40, vec![40])];
+    let out = Engine::new(OWN).scan(&inputs.input(&w.store, &t, &[&everywhere]));
+    assert_eq!(kills(&out), all);
+    // Declining is no opinion, not a protect: the other file's kills stand.
+    let out = Engine::new(OWN).scan(&inputs.input(&w.store, &t, &[&scoped, &everywhere]));
+    assert_eq!(kills(&out), all);
 }
 
 /// A process that is orphaned at `orphaned`, and the child of a live shell otherwise.
@@ -390,10 +353,7 @@ fn nothing_is_killed_before_its_quarantine_elapses_and_a_lapse_resets_it() {
         "personal.lua",
         r#"{ name = "reap", match = "nx-root", when = "orphaned", quarantine = "10m", enforce = true },"#,
     );
-    let sources = [Source {
-        scope: &Scope::Personal,
-        rules: &personal,
-    }];
+    let sources = [&personal];
     let inputs = Inputs::new();
     let mut engine = Engine::new(OWN);
     let mut scan = |w: &mut World, at: u64, orphaned: bool| {
@@ -427,10 +387,7 @@ fn quarantine_clocks_of_vanished_processes_are_dropped() {
         "personal.lua",
         r#"{ name = "reap", match = "nx-root", when = "always", quarantine = "10m", enforce = true },"#,
     );
-    let sources = [Source {
-        scope: &Scope::Personal,
-        rules: &personal,
-    }];
+    let sources = [&personal];
     let inputs = Inputs::new();
     let mut engine = Engine::new(OWN);
     let t = w.table(100, orphan_or_not(true));
@@ -461,10 +418,7 @@ fn observe_mode_and_enforce_false_never_kill() {
             r#"{ name = "soft", match = "vitest", when = "always", quarantine = "0s" },"#
         ),
     );
-    let sources = [Source {
-        scope: &Scope::Personal,
-        rules: &personal,
-    }];
+    let sources = [&personal];
     let mut inputs = Inputs::new();
     let out = Engine::new(OWN).scan(&inputs.input(&w.store, &t, &sources));
     // enforce = false: would kill, even in enforce mode.
@@ -491,10 +445,7 @@ fn roots(n: i32) -> Vec<SyntheticProcess> {
 fn a_scan_exceeding_the_fuse_kills_nothing() {
     let mut w = world();
     let personal = rules("personal.lua", &kill("reap", "nx-root"));
-    let sources = [Source {
-        scope: &Scope::Personal,
-        rules: &personal,
-    }];
+    let sources = [&personal];
     let inputs = Inputs::new();
     let mut engine = Engine::new(OWN);
     let limit = i32::try_from(FUSE_LIMIT).unwrap();
@@ -535,10 +486,7 @@ fn a_scan_exceeding_the_fuse_kills_nothing() {
 fn a_kill_in_flight_is_skipped_and_not_counted_by_the_fuse() {
     let mut w = world();
     let personal = rules("personal.lua", &kill("reap", "nx-root"));
-    let sources = [Source {
-        scope: &Scope::Personal,
-        rules: &personal,
-    }];
+    let sources = [&personal];
     let limit = i32::try_from(FUSE_LIMIT).unwrap();
     let mut procs = roots(limit + 1);
     // A worker of the first root, already being killed.
@@ -569,10 +517,7 @@ fn a_kill_folds_into_the_topmost_killed_ancestor() {
         ],
     );
     let personal = rules("personal.lua", &kill("reap", "nx-root"));
-    let sources = [Source {
-        scope: &Scope::Personal,
-        rules: &personal,
-    }];
+    let sources = [&personal];
     let inputs = Inputs::new();
     let out = Engine::new(OWN).scan(&inputs.input(&w.store, &t, &sources));
     assert_eq!(kills(&out), vec![(20, vec![20, 21, 22, 23])]);
@@ -598,10 +543,7 @@ fn a_real_kill_does_not_fold_into_a_would_kill() {
             r#"{ name = "soft", match = "soft-root", when = "always", quarantine = "0s" },"#
         ),
     );
-    let sources = [Source {
-        scope: &Scope::Personal,
-        rules: &personal,
-    }];
+    let sources = [&personal];
     let inputs = Inputs::new();
     let out = Engine::new(OWN).scan(&inputs.input(&w.store, &t, &sources));
     assert_eq!(kills(&out), vec![(21, vec![21])]);
@@ -628,10 +570,7 @@ fn an_origin_anchor_stops_the_subtree_and_is_never_killed() {
         "personal.lua",
         &format!("{}{}", kill("reap", "nx-root"), kill("agents", "claude")),
     );
-    let sources = [Source {
-        scope: &Scope::Personal,
-        rules: &personal,
-    }];
+    let sources = [&personal];
     let inputs = Inputs::new();
     let out = Engine::new(OWN).scan(&inputs.input(&w.store, &t, &sources));
     assert_eq!(kills(&out), vec![(20, vec![20, 23])]);
@@ -659,10 +598,7 @@ fn hard_guards_keep_the_daemon_its_ancestors_and_other_users_out() {
         ],
     );
     let personal = rules("personal.lua", &kill("reap", "nx-root"));
-    let sources = [Source {
-        scope: &Scope::Personal,
-        rules: &personal,
-    }];
+    let sources = [&personal];
     let inputs = Inputs::new();
     let out = Engine::new(OWN).scan(&inputs.input(&w.store, &t, &sources));
     assert_eq!(kills(&out), vec![(20, vec![20, 21])]);
@@ -690,10 +626,7 @@ fn explain_does_not_touch_the_quarantine_or_the_fuse() {
             r#"{ name = "slow", match = "vitest", when = "always", quarantine = "10m", enforce = true },"#
         ),
     );
-    let sources = [Source {
-        scope: &Scope::Personal,
-        rules: &personal,
-    }];
+    let sources = [&personal];
     let inputs = Inputs::new();
     let engine = Engine::new(OWN);
     let limit = i32::try_from(FUSE_LIMIT).unwrap();
@@ -726,7 +659,7 @@ fn explain_does_not_touch_the_quarantine_or_the_fuse() {
 }
 
 #[test]
-fn explain_tells_why_with_an_unregistered_rules_file_scoped_to_a_repo() {
+fn explain_tells_why_with_an_unregistered_rules_file() {
     let mut w = world();
     let t = w.table(
         100,
@@ -738,7 +671,6 @@ fn explain_tells_why_with_an_unregistered_rules_file_scoped_to_a_repo() {
             in_dir(proc(22, 1, "/bin/nx-root report"), &w.a),
             in_dir(proc(23, 1, "/bin/nx-root broken"), &w.a),
             in_dir(proc(24, 1, "/bin/nx-root kept"), &w.a),
-            in_dir(proc(30, 1, "/bin/nx-root other-repo"), &w.b),
         ],
     );
     let adhoc = rules(
@@ -751,13 +683,9 @@ fn explain_tells_why_with_an_unregistered_rules_file_scoped_to_a_repo() {
         { name = "broken", match = "broken", when = "always",
           judge = function(p) error("boom") end },
         { name = "kept", match = "kept", when = "always", quarantine = "0s", enforce = true },
-        { name = "other", match = "other-repo", when = "always" },
         "#,
     );
-    let sources = [Source {
-        scope: &w.scope_a,
-        rules: &adhoc,
-    }];
+    let sources = [&adhoc];
     let mut inputs = Inputs::new();
     inputs.keep = HashSet::from([key(24, 24)]);
     let engine = Engine::new(OWN);
@@ -799,8 +727,6 @@ fn explain_tells_why_with_an_unregistered_rules_file_scoped_to_a_repo() {
             by: Blocker::Keep { pid: 24 }
         }
     );
-    // The file is scoped to repo a.
-    assert!(explained.iter().all(|e| e.key.pid != 30));
 
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].source, "/tmp/new/rules.lua");
@@ -817,10 +743,7 @@ fn scan_returns_eval_errors_per_source() {
         r#"{ name = "broken", match = "nx-root", when = "always",
              judge = function(p) return p.idel > 60 end },"#,
     );
-    let sources = [Source {
-        scope: &Scope::Personal,
-        rules: &personal,
-    }];
+    let sources = [&personal];
     let inputs = Inputs::new();
     let out = Engine::new(OWN).scan(&inputs.input(&w.store, &t, &sources));
     assert!(out.actions.is_empty());
@@ -836,10 +759,7 @@ fn action_facts_carry_the_argv_but_never_print_it() {
         vec![launchd(), proc(20, 1, "/bin/nx-root --token=hunter2")],
     );
     let personal = rules("personal.lua", &kill("reap", "nx-root"));
-    let sources = [Source {
-        scope: &Scope::Personal,
-        rules: &personal,
-    }];
+    let sources = [&personal];
     let inputs = Inputs::new();
     let out = Engine::new(OWN).scan(&inputs.input(&w.store, &t, &sources));
     let facts = &out.actions[0].facts;

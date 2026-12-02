@@ -1,6 +1,7 @@
--- Example personal rules: copy to `~/.config/leukocyte/rules.lua`. Unlike a repo's rules,
--- these see every process of yours. They reload on save; `leukocyte check` shows what each rule
--- would do now.
+-- Example rules that are not about one repo, for tools any agent starts anywhere. Keep the file
+-- in a repo of yours (dotfiles, say) and register it with `leukocyte add <path>`. Its rules
+-- judge every process of yours, wherever it runs. It reloads on save; `leukocyte check` shows
+-- what each rule would do now.
 return {
   api = 1,
   -- Environment variables rules may read as `p.env.NAME`; every other variable stays unread.
@@ -36,8 +37,9 @@ return {
       -- Called for every match, whatever `when` and `idle` say; a verb it returns replaces the
       -- declarative verdict, nil keeps it.
       judge = function(p)
-        -- `newer_twins`: live processes with the same executable and argv, in the same
-        -- registered repo, started after this one; nil outside a registered repo.
+        -- `newer_twins`: live processes with the same executable and argv, started after this
+        -- one, wherever they run; nil when the argv cannot be read. Compare `p.cwd` here to
+        -- count only copies in one checkout.
         local twins = p.newer_twins
         if p.orphan and twins ~= nil and twins >= 3 then
           return "kill", string.format("%d newer copies are running", twins)

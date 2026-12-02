@@ -24,10 +24,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::engine::{
     Action, ActionKind, CandidateState, Engine, Explanation, Mode, NoVerdictWhy, Own, RuleRef,
-    ScanInput, Scope, Source,
+    ScanInput,
 };
 use crate::facts::table::ProcessTable;
-use crate::facts::{FactStore, ProcKey, RepoId, Repos};
+use crate::facts::{FactStore, ProcKey};
 use crate::kill::{Executor, KillJob, KillReport};
 use crate::platform::{self, NotifyState};
 use crate::rules::{Human, RuleSet};
@@ -35,7 +35,7 @@ use crate::rules::{Human, RuleSet};
 pub use config::{Config, ConfigMode, Paths, SCAN_INTERVAL};
 use ipc::{
     CheckEvalError, CheckReply, Command, EvalErrorStatus, ExplanationReply, FuseStatus,
-    InFlightStatus, RepoStatus, Request, Response, ScanStatus, SourceStatus, StatusReply,
+    InFlightStatus, Request, Response, ScanStatus, SourceStatus, StatusReply,
 };
 pub use lifecycle::Exit;
 use log::{ActionLog, Event, Failed, KillReportFields, Skipped, rfc3339};
@@ -156,14 +156,6 @@ impl Notifier {
     }
 }
 
-/// A repo from `config.toml`.
-struct RepoSource {
-    /// As written in the config.
-    path: PathBuf,
-    /// The repo and its rules file; an error when the path could not be registered.
-    registered: Result<(Scope, RulesFile), String>,
-}
-
 /// A kill handed to the executor and not reported yet.
 struct InFlight {
     rule: RuleRef,
@@ -181,10 +173,8 @@ pub(crate) struct Daemon {
     config: Config,
     config_seen: Option<Fingerprint>,
     config_error: Option<String>,
-    registry: Repos,
-    repos: Vec<RepoSource>,
-    personal_scope: Scope,
-    personal: RulesFile,
+    /// The registered rules files, in the order of the config.
+    rules: Vec<RulesFile>,
 
     store: FactStore,
     engine: Engine,
@@ -211,7 +201,6 @@ impl Daemon {
         let redactor = Redactor::new().map_err(io::Error::other)?;
         let own = Own::current();
         let mut daemon = Self {
-            personal: RulesFile::new(paths.personal_rules()),
             paths,
             redactor,
             log,
@@ -220,10 +209,8 @@ impl Daemon {
             config: Config::default(),
             config_seen: None,
             config_error: None,
-            registry: Repos::default(),
-            repos: Vec::new(),
-            personal_scope: Scope::Personal,
-            store: FactStore::new(Repos::default()),
+            rules: Vec::new(),
+            store: FactStore::new(),
             engine: Engine::new(own),
             executor: Executor::new(own),
             table: None,
@@ -248,15 +235,8 @@ impl Daemon {
     /// by `status` until it is fixed.
     pub fn reload(&mut self) {
         self.reload_config();
-        let refresh = self.personal.refresh();
-        let name = self.personal.path().display().to_string();
-        self.report_refresh(&name, refresh);
-        for i in 0..self.repos.len() {
-            let Some(RepoSource {
-                registered: Ok((_, file)),
-                ..
-            }) = self.repos.get_mut(i)
-            else {
+        for i in 0..self.rules.len() {
+            let Some(file) = self.rules.get_mut(i) else {
                 continue;
             };
             let refresh = file.refresh();
@@ -264,10 +244,11 @@ impl Daemon {
             self.report_refresh(&name, refresh);
         }
         let mut dirs = vec![self.paths.config.clone()];
-        dirs.extend(self.repos.iter().filter_map(|r| {
-            let (_, file) = r.registered.as_ref().ok()?;
-            file.path().parent().map(Path::to_path_buf)
-        }));
+        dirs.extend(
+            self.rules
+                .iter()
+                .filter_map(|file| file.path().parent().map(Path::to_path_buf)),
+        );
         for (dir, e) in self.watches.sync(&dirs) {
             eprintln!("leukocyte: cannot watch {}: {e}", dir.display());
         }
@@ -323,45 +304,28 @@ impl Daemon {
         self.config_error = Some(message);
     }
 
-    /// Applies a config that parsed: the mode, and the repos registered again from scratch.
-    /// A repo that stays keeps its loaded rules.
+    /// Applies a config that parsed: the mode, and the rules files. A file that stays keeps
+    /// its loaded rules; a path listed twice is loaded once.
     fn apply_config(&mut self, config: Config) {
-        let mut registry = Repos::default();
-        let mut previous: HashMap<RepoId, RulesFile> = self
-            .repos
+        let mut previous: HashMap<PathBuf, RulesFile> = self
+            .rules
             .drain(..)
-            .filter_map(|r| match r.registered {
-                Ok((Scope::Repo(id), file)) => Some((id, file)),
-                _ => None,
-            })
+            .map(|file| (file.path().to_path_buf(), file))
             .collect();
-        let mut seen: HashMap<RepoId, PathBuf> = HashMap::new();
-        for path in &config.repos {
-            let registered = match registry.register(path) {
-                Err(e) => Err(e.to_string()),
-                Ok(id) => match seen.get(&id) {
-                    Some(first) => Err(format!("the same repo as {}", first.display())),
-                    None => {
-                        seen.insert(id.clone(), path.clone());
-                        let file = previous.remove(&id).unwrap_or_else(|| {
-                            RulesFile::new(id.root().join(watch::RULES_DIR).join(watch::RULES_FILE))
-                        });
-                        Ok((Scope::Repo(id), file))
-                    }
-                },
-            };
-            self.repos.push(RepoSource {
-                path: path.clone(),
-                registered,
-            });
+        for path in &config.rules {
+            if self.rules.iter().any(|f| f.path() == path) {
+                continue;
+            }
+            let file = previous
+                .remove(path)
+                .unwrap_or_else(|| RulesFile::new(path.clone()));
+            self.rules.push(file);
         }
-        self.store.set_repos(registry.clone());
-        self.registry = registry;
         let mut event = Event::new("config_loaded");
         event.message = Some(format!(
-            "mode {:?}, {} repos",
+            "mode {:?}, {} rules files",
             config.mode,
-            config.repos.len()
+            self.rules.len()
         ));
         self.record(&event);
         self.config = config;
@@ -405,7 +369,7 @@ impl Daemon {
         let env: Vec<String> = self
             .sources()
             .iter()
-            .flat_map(|s| s.rules.env().iter().cloned())
+            .flat_map(|s| s.env().iter().cloned())
             .collect();
         let table = match ProcessTable::snapshot(env) {
             Ok(table) => table,
@@ -435,7 +399,7 @@ impl Daemon {
 
         let in_flight = self.in_flight_keys();
         let output = {
-            let sources = sources(&self.personal_scope, &self.personal, &self.repos);
+            let sources: Vec<&RuleSet> = self.rules.iter().filter_map(RulesFile::rules).collect();
             let input = ScanInput {
                 view: self.store.view(&table),
                 sources: &sources,
@@ -481,9 +445,9 @@ impl Daemon {
         platform::release_free_memory();
     }
 
-    /// The loaded rules files, personal first.
-    fn sources(&self) -> Vec<Source<'_>> {
-        sources(&self.personal_scope, &self.personal, &self.repos)
+    /// The rules in force, one set per registered file that has loaded.
+    fn sources(&self) -> Vec<&RuleSet> {
+        self.rules.iter().filter_map(RulesFile::rules).collect()
     }
 
     fn in_flight_keys(&self) -> HashSet<ProcKey> {
@@ -613,7 +577,7 @@ impl Daemon {
     pub fn handle(&mut self, request: Request) -> Response {
         match request {
             Request::Status => Response::Status(Box::new(self.status_reply())),
-            Request::Check { repo_path, rules } => self.check(repo_path.as_deref(), rules),
+            Request::Check { file } => self.check(file.as_deref()),
             Request::Keep { pid } => self.keep(pid),
             Request::Mode { mode } => self.set_mode(mode),
         }
@@ -653,37 +617,24 @@ impl Daemon {
         }
     }
 
-    /// Explains the last scan through the registered rules, or through `rules` (a rules file's
-    /// text) scoped to `repo_path`.
-    fn check(&self, repo_path: Option<&str>, rules: Option<String>) -> Response {
+    /// Explains the last scan through the registered rules, or through the rules file at
+    /// `file` (with its data file) alone.
+    fn check(&self, file: Option<&str>) -> Response {
         let Some(table) = &self.table else {
             return Response::error(
                 "no scan to explain: none has completed yet, or the last one failed (see status)",
             );
         };
-        let repo = match repo_path.map(|p| self.registered_repo(Path::new(p))) {
+        let adhoc = match file {
             None => None,
-            Some(Ok(id)) => Some(id),
-            Some(Err(message)) => return Response::error(message),
-        };
-        let adhoc = match rules {
-            None => None,
-            Some(text) => match RuleSet::load("check", text.as_bytes()) {
+            Some(path) => match RuleSet::load_file(Path::new(path)) {
                 Ok(set) => Some(set),
                 Err(e) => return Response::error(format!("the rules do not load: {e}")),
             },
         };
-        let adhoc_scope = repo.clone().map_or(Scope::Personal, Scope::Repo);
-        let sources: Vec<Source<'_>> = match &adhoc {
-            Some(set) => vec![Source {
-                scope: &adhoc_scope,
-                rules: set,
-            }],
-            None => self
-                .sources()
-                .into_iter()
-                .filter(|s| repo.is_none() || s.scope == &adhoc_scope)
-                .collect(),
+        let sources: Vec<&RuleSet> = match &adhoc {
+            Some(set) => vec![set],
+            None => self.sources(),
         };
         let in_flight = self.in_flight_keys();
         let input = ScanInput {
@@ -709,27 +660,6 @@ impl Daemon {
                 })
                 .collect(),
         })
-    }
-
-    /// The registered repo `path` belongs to (its root or any worktree).
-    fn registered_repo(&self, path: &Path) -> Result<RepoId, String> {
-        let mut probe = self.registry.clone();
-        let id = probe
-            .register(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        let registered = self
-            .repos
-            .iter()
-            .any(|r| matches!(&r.registered, Ok((Scope::Repo(known), _)) if *known == id));
-        if registered {
-            Ok(id)
-        } else {
-            Err(format!(
-                "{} is not a registered repo: add it to {}",
-                path.display(),
-                self.paths.config_file().display()
-            ))
-        }
     }
 
     fn explanation_reply(&self, table: &ProcessTable, e: Explanation) -> ExplanationReply {
@@ -764,23 +694,7 @@ impl Daemon {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             mode: self.config.mode,
             config_error: self.config_error.clone(),
-            repos: self
-                .repos
-                .iter()
-                .map(|r| match &r.registered {
-                    Ok((_, file)) => RepoStatus {
-                        path: r.path.display().to_string(),
-                        register_error: None,
-                        rules: source_status(file),
-                    },
-                    Err(e) => RepoStatus {
-                        path: r.path.display().to_string(),
-                        register_error: Some(e.clone()),
-                        rules: SourceStatus::default(),
-                    },
-                })
-                .collect(),
-            personal: source_status(&self.personal),
+            rules: self.rules.iter().map(source_status).collect(),
             last_scan: self.last_scan.clone(),
             in_flight: self
                 .in_flight
@@ -820,30 +734,11 @@ impl Daemon {
     }
 }
 
-/// The loaded rules files, personal first.
-fn sources<'a>(
-    personal_scope: &'a Scope,
-    personal: &'a RulesFile,
-    repos: &'a [RepoSource],
-) -> Vec<Source<'a>> {
-    let personal = personal.rules().map(|rules| Source {
-        scope: personal_scope,
-        rules,
-    });
-    let repos = repos.iter().filter_map(|r| {
-        let (scope, file) = r.registered.as_ref().ok()?;
-        Some(Source {
-            scope,
-            rules: file.rules()?,
-        })
-    });
-    personal.into_iter().chain(repos).collect()
-}
-
 fn source_status(file: &RulesFile) -> SourceStatus {
     SourceStatus {
         file: file.path().display().to_string(),
         loaded: file.rules().is_some(),
+        data: file.with_data(),
         rule_count: file.rules().map_or(0, |r| r.rules().len()),
         error: file.error().map(|e| e.message.clone()),
     }
@@ -855,6 +750,7 @@ fn why_text(why: &NoVerdictWhy) -> String {
         NoVerdictWhy::IdleBelow { idle, need } => {
             format!("idle {} of the {} needed", Human(*idle), Human(*need))
         }
+        NoVerdictWhy::JudgeDeclined => "the judge declined (returned false)".to_owned(),
         NoVerdictWhy::EvalError(message) => format!("evaluation failed: {message}"),
         NoVerdictWhy::FactsUnknown => "facts unknown".to_owned(),
     }
