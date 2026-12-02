@@ -25,7 +25,7 @@ pub struct Event {
     /// RFC 3339, UTC, milliseconds.
     pub ts: String,
     /// `action`, `kill_report`, `kill_failed`, `fuse`, `eval_error`, `rules_error`,
-    /// `rules_loaded`, `config_error`, `config_loaded`, `scan_error`, `keep`.
+    /// `rules_loaded`, `config_error`, `config_loaded`, `scan_error`, `keep`, `panic`.
     pub event: &'static str,
     /// The action's kind: `kill`, `report`, `would_kill`, `blocked`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -147,6 +147,27 @@ impl ActionLog {
         self.size = 0;
         Ok(())
     }
+}
+
+/// Records every panic in the log at `path` as a `panic` event, then hands it to the default hook
+/// (stderr, the daemon's log). The daemon's log has no timestamps, and a panic that ends the daemon
+/// would otherwise leave no trace next to the events around it. A panic in a Luau callback, which
+/// the judge turns into no verdict, is recorded too: it is a bug either way.
+pub fn record_panics(path: PathBuf) {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let mut event = Event::new("panic");
+        let payload = info.payload_as_str().unwrap_or("(no message)");
+        event.message = Some(match info.location() {
+            Some(at) => format!("{payload} at {at}"),
+            None => payload.to_owned(),
+        });
+        // Best effort: a hook must not panic, and stderr still gets the panic below.
+        if let Ok(mut log) = ActionLog::open(&path) {
+            let _ = log.write(&event);
+        }
+        default(info);
+    }));
 }
 
 fn open_private(path: &Path) -> io::Result<File> {
