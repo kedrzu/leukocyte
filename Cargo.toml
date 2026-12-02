@@ -30,7 +30,11 @@ opt-level = "z"
 lto = true
 strip = true
 codegen-units = 1
-panic = "abort"
+# Not "abort": Luau raises errors as C++ exceptions, and a judge over its time or memory budget
+# raises one from mlua's interrupt callback, through Rust frames. Under "abort" that foreign unwind
+# aborts the daemon ("panic in a function that cannot unwind") instead of giving no verdict.
+# `tests/release_profile.rs` holds this.
+panic = "unwind"
 
 [dev-dependencies]
 tempfile = "3"

@@ -47,6 +47,7 @@ use watch::{Fingerprint, Refresh, RulesFile, Watches};
 /// Returns an error when it cannot start, and an [`Exit`] when its app was upgraded or removed.
 pub fn run_daemon() -> io::Result<Exit> {
     let paths = Paths::from_env()?;
+    log::record_panics(paths.action_log());
     let interval = config::scan_interval(paths.isolated, std::env::var_os(config::INTERVAL_ENV));
     let (wake_tx, wake_rx) = mpsc::channel::<Wake>();
 
@@ -432,7 +433,7 @@ impl Daemon {
                 );
             }
         }
-        self.track_eval_errors(&output.eval_errors);
+        self.track_eval_errors(&table, &output.eval_errors);
 
         self.last_scan = Some(ScanStatus {
             at: rfc3339(table.taken_at()),
@@ -543,8 +544,13 @@ impl Daemon {
         self.record(&event);
     }
 
-    /// Logs and notifies each failing evaluation once, until it stops failing.
-    fn track_eval_errors(&mut self, errors: &[crate::engine::SourceEvalError]) {
+    /// Logs and notifies each failing evaluation once, until it stops failing. The log line names
+    /// the process it failed on, so a judge that runs over its budget can be traced to its input.
+    fn track_eval_errors(
+        &mut self,
+        table: &ProcessTable,
+        errors: &[crate::engine::SourceEvalError],
+    ) {
         let mut current = BTreeMap::new();
         for e in errors {
             let message = self.redactor.text(&e.error.message);
@@ -559,6 +565,11 @@ impl Daemon {
                     event.source = Some(id.0.clone());
                     event.rule = Some(id.1.clone());
                     event.pid = Some(e.key.pid);
+                    event.start = Some(e.key.start);
+                    if let Some(cmdline) = table.get(e.key).and_then(|p| p.cmdline()) {
+                        event.exe = Some(cmdline.exe.clone());
+                        event.argv = Some(self.redactor.argv(&cmdline.argv));
+                    }
                     event.message = Some(id.2.clone());
                     self.record(&event);
                     self.notifier.send(
