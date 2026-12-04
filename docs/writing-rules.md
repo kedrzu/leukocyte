@@ -198,9 +198,10 @@ Durations are `"<n>s|m|h|d"` or combinations such as `"1h30m"`.
 
 The declarative part is a kill when `when` holds and `idle` is met. `judge` is then called for every
 process the matcher hits, whether or not that holds; a verb it returns replaces the declarative
-verdict, and `false` drops it. A judge's Lua code has 10 ms, its reads of facts (`cwd`, sockets,
-argv) 250 ms, and the file's Luau state 8 MiB; a judge that errors, runs over budget or returns
-garbage gives no verdict, and no verdict never kills. The sandbox has no `io`, `os`, `require` or
+verdict, and `false` drops it. A judge's Lua code has 10 ms of CPU, its reads of facts (`cwd`,
+sockets, argv) 250 ms of CPU, and the file's Luau state 8 MiB; time spent waiting for a core on a
+busy machine is not counted. A judge that errors, runs over budget or returns garbage gives no
+verdict, and no verdict never kills. The sandbox has no `io`, `os`, `require` or
 `debug`.
 
 `p`, the process a judge sees (durations in seconds, sizes in bytes; a fact that cannot be read is

@@ -467,6 +467,16 @@ fn reading_facts_is_not_charged_to_the_judge_budget() {
 }
 
 #[test]
+fn time_spent_off_the_cpu_is_charged_to_no_budget() {
+    let w = world();
+    procview::FACT_WAIT.set(FACT_BUDGET);
+    let set = judged("", "return p.cwd and p.cmd and 'report' or nil");
+    let verdict = w.eval(&set, 20);
+    procview::FACT_WAIT.set(Duration::ZERO);
+    assert_eq!(verdict.unwrap().map(|v| v.verb), Some(Verb::Report));
+}
+
+#[test]
 fn a_judge_reading_facts_longer_than_the_fact_budget_yields_no_verdict() {
     let w = world();
     slow_facts(FACT_BUDGET / 2);

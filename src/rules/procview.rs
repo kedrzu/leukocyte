@@ -19,20 +19,23 @@ use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mlua::{
     AnyUserData, Function, IntoLua, Lua, MetaMethod, Table, UserData, UserDataMethods, Value,
 };
 
 use crate::facts::{FactView, OriginKind, ProcKey};
+use crate::platform::thread_cpu_time;
 use crate::rules::schema::{Rule, command_line};
 use crate::rules::{FACT_BUDGET, holds};
 
 #[cfg(test)]
 thread_local! {
-    /// How long computing a field takes on top of the real read, to test the fact budget.
+    /// How much CPU computing a field burns on top of the real read, to test the fact budget.
     pub(super) static FACT_DELAY: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    /// How long computing a field sleeps, standing in for a thread waiting for a core.
+    pub(super) static FACT_WAIT: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
 /// The userdata handed to a `judge`.
@@ -69,7 +72,7 @@ pub(super) struct Resolver<'a> {
     /// The rule being evaluated, for `holds`.
     rule: &'a Rule,
     /// The judge's deadline, read by the Luau interrupt.
-    deadline: Rc<Cell<Option<Instant>>>,
+    deadline: Rc<Cell<Option<Duration>>>,
     /// The time spent computing fields so far.
     reading: Cell<Duration>,
     cache: RefCell<HashMap<(ProcKey, String), Value>>,
@@ -80,7 +83,7 @@ impl<'a> Resolver<'a> {
         view: FactView<'a>,
         env: &'a [String],
         rule: &'a Rule,
-        deadline: Rc<Cell<Option<Instant>>>,
+        deadline: Rc<Cell<Option<Duration>>>,
     ) -> Self {
         Self {
             view,
@@ -113,9 +116,9 @@ impl<'a> Resolver<'a> {
         if let Some(value) = self.cache.borrow().get(&cache_key) {
             return Ok(value.clone());
         }
-        let started = Instant::now();
+        let started = thread_cpu_time();
         let value = self.compute(lua, key, &resolver, &name)?;
-        self.charge(started.elapsed())?;
+        self.charge(thread_cpu_time().saturating_sub(started))?;
         self.cache.borrow_mut().insert(cache_key, value.clone());
         Ok(value)
     }
@@ -126,7 +129,7 @@ impl<'a> Resolver<'a> {
         self.reading.set(reading);
         if reading > FACT_BUDGET {
             return Err(mlua::Error::runtime(format!(
-                "fact budget exceeded: reading facts took over {} ms",
+                "fact budget exceeded: reading facts used over {} ms of CPU",
                 FACT_BUDGET.as_millis()
             )));
         }
@@ -142,7 +145,11 @@ impl<'a> Resolver<'a> {
         name: &str,
     ) -> mlua::Result<Value> {
         #[cfg(test)]
-        std::thread::sleep(FACT_DELAY.get());
+        {
+            let until = thread_cpu_time() + FACT_DELAY.get();
+            while thread_cpu_time() < until {}
+            std::thread::sleep(FACT_WAIT.get());
+        }
         let table = self.view.table();
         let Some(process) = table.get(key) else {
             return Ok(Value::Nil);
