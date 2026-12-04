@@ -446,6 +446,60 @@ fn a_judge_that_runs_too_long_yields_no_verdict() {
     }
 }
 
+/// Sets how long computing each field takes, for the current test thread.
+fn slow_facts(delay: Duration) {
+    procview::FACT_DELAY.set(delay);
+}
+
+#[test]
+fn reading_facts_is_not_charged_to_the_judge_budget() {
+    let w = world();
+    slow_facts(JUDGE_BUDGET);
+    // Five fields of two processes, each slower than the whole judge budget.
+    let set = judged(
+        "",
+        "return p.cwd ~= nil and p.orphan and #p.children == 1 and p.children[1].cmd ~= nil \
+         and 'report' or nil",
+    );
+    let verdict = w.eval(&set, 20);
+    slow_facts(Duration::ZERO);
+    assert_eq!(verdict.unwrap().map(|v| v.verb), Some(Verb::Report));
+}
+
+#[test]
+fn time_spent_off_the_cpu_is_charged_to_no_budget() {
+    let w = world();
+    procview::FACT_WAIT.set(FACT_BUDGET);
+    let set = judged("", "return p.cwd and p.cmd and 'report' or nil");
+    let verdict = w.eval(&set, 20);
+    procview::FACT_WAIT.set(Duration::ZERO);
+    assert_eq!(verdict.unwrap().map(|v| v.verb), Some(Verb::Report));
+}
+
+#[test]
+fn a_judge_reading_facts_longer_than_the_fact_budget_yields_no_verdict() {
+    let w = world();
+    slow_facts(FACT_BUDGET / 2);
+    let set = judged("", "return p.cwd and p.cmd and p.age and 'report' or nil");
+    let err = w.eval(&set, 20);
+    slow_facts(Duration::ZERO);
+    let err = err.unwrap_err();
+    assert!(err.message.contains("fact budget"), "{err}");
+}
+
+#[test]
+fn a_judge_looping_between_fact_reads_still_runs_out_of_time() {
+    let w = world();
+    slow_facts(Duration::from_millis(1));
+    let set = judged("", "while true do local _ = p.cwd end");
+    let started = Instant::now();
+    let err = w.eval(&set, 20);
+    slow_facts(Duration::ZERO);
+    let err = err.unwrap_err();
+    assert!(err.message.contains("time budget"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
 #[test]
 fn a_judge_over_its_memory_budget_yields_no_verdict_and_the_state_recovers() {
     let w = world();
@@ -575,6 +629,18 @@ fn a_judge_verb_overrides_and_nil_keeps_the_declarative_verdict() {
 }
 
 #[test]
+fn holds_tells_the_judge_whether_the_declarative_part_holds() {
+    let w = world();
+    // Abandoned and idle 20 minutes.
+    check_rule(&w, 20, "idle = \"15m\",", "assert(p.holds == true)");
+    check_rule(&w, 20, "idle = \"30m\",", "assert(p.holds == false)");
+    // A live origin: not abandoned. A child of an abandoned process is not orphaned itself.
+    check_rule(&w, 50, "", "assert(p.holds == false)");
+    check_rule(&w, 20, "", "assert(p.children[1].holds == false)");
+    check_rule(&w, 50, "when = \"orphaned\",", "assert(p.holds == true)");
+}
+
+#[test]
 fn a_judge_returning_false_declines_whatever_the_declarative_part_says() {
     let w = world();
     let decline = judged("", "return false, 'not mine'");
@@ -699,6 +765,13 @@ fn check(w: &World, pid: i32, checks: &str) {
     assert_eq!(verdict.map(|v| v.verb), Some(Verb::Report));
 }
 
+/// Like [`check`], for a rule with the declarative part `extra`.
+fn check_rule(w: &World, pid: i32, extra: &str, checks: &str) {
+    let set = judged(extra, &format!("{checks}\nreturn 'report'"));
+    let verdict = w.eval(&set, pid).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(verdict.map(|v| v.verb), Some(Verb::Report));
+}
+
 #[test]
 fn procview_exposes_the_documented_fields() {
     let w = world();
@@ -718,6 +791,7 @@ fn procview_exposes_the_documented_fields() {
         assert(p.rss == 4096)
         assert(p.cpu == 0, tostring(p.cpu))
         assert(p.orphan == true)
+        assert(p.holds == true)
         assert(p.session_alive == nil)
         assert(p.origin.kind == "agent" and p.origin.alive == false)
         assert(p.env.NX_TASK_TARGET_PROJECT == "web")

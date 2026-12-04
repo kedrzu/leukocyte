@@ -17,11 +17,12 @@ use std::cell::Cell;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mlua::{AnyUserData, Function, Lua, MultiValue, Value};
 
 use crate::facts::{FactView, OriginKind, ProcFacts, ProcKey};
+use crate::platform::thread_cpu_time;
 use procview::{ProcView, Resolver};
 
 pub use load::MEMORY_LIMIT;
@@ -30,9 +31,15 @@ pub use schema::{
     parse_duration,
 };
 
-/// How long one `judge` call may run.
+/// How much CPU the Lua code of one `judge` call may use. Budgets are thread CPU time, not wall
+/// time, so a judge is not failed for waiting on a busy machine; reading a fact is not counted:
+/// its time goes to [`FACT_BUDGET`].
 pub const JUDGE_BUDGET: Duration = Duration::from_millis(10);
-/// How long running a rules file's top level may take.
+/// How much CPU one `judge` call may spend reading facts (cwd, sockets, argv) from the kernel. Each
+/// fact is read at most once per call, but a judge walking a large tree reads thousands of file
+/// descriptors, and on a loaded machine that takes longer than any budget sized for Lua code.
+pub const FACT_BUDGET: Duration = Duration::from_millis(250);
+/// How much CPU running a rules file's top level may use.
 pub const LOAD_BUDGET: Duration = Duration::from_millis(100);
 /// The longest judge reason kept; a longer one is cut.
 pub const MAX_JUDGE_REASON_CHARS: usize = 200;
@@ -46,8 +53,8 @@ pub struct RuleSet {
     env: Vec<String>,
     rules: Vec<Rule>,
     lua: Lua,
-    /// Read by the state's interrupt; set while Lua code runs.
-    deadline: Rc<Cell<Option<Instant>>>,
+    /// Read by the state's interrupt; set while Lua code runs. In [`thread_cpu_time`].
+    deadline: Rc<Cell<Option<Duration>>>,
 }
 
 impl fmt::Debug for RuleSet {
@@ -124,7 +131,7 @@ impl RuleSet {
             .transpose()?;
         let deadline = Rc::new(Cell::new(None));
         let lua = load::new_state(&deadline, data.as_ref()).map_err(|e| error(e.to_string()))?;
-        deadline.set(Some(Instant::now() + LOAD_BUDGET));
+        deadline.set(Some(thread_cpu_time() + LOAD_BUDGET));
         let returned = load::run_chunk(&lua, name, source);
         deadline.set(None);
         let returned = returned.map_err(|e| error(e.to_string()))?;
@@ -235,8 +242,8 @@ impl RuleSet {
             rule: rule.name.clone(),
             message,
         };
-        let resolver = Resolver::new(view, &self.env);
-        self.deadline.set(Some(Instant::now() + JUDGE_BUDGET));
+        let resolver = Resolver::new(view, &self.env, rule, Rc::clone(&self.deadline));
+        self.deadline.set(Some(thread_cpu_time() + JUDGE_BUDGET));
         let returned = self.lua.scope(|scope| {
             let resolver =
                 scope.create_function(move |lua, (view, field): (AnyUserData, Value)| {

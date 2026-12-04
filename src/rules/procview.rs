@@ -9,18 +9,34 @@
 //! A view is valid for one evaluation only. Every read goes through a resolver function scoped
 //! to that evaluation; a view a judge stashed and reads later fails, and can never read the
 //! facts of another process. Views and the tables they return are read-only.
+//!
+//! The time a field takes to compute is not charged to the judge's
+//! [`JUDGE_BUDGET`](crate::rules::JUDGE_BUDGET), which bounds Lua code: it pushes the deadline
+//! back by that time, and is charged to the [`FACT_BUDGET`] instead.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::rc::Rc;
+use std::time::Duration;
 
 use mlua::{
     AnyUserData, Function, IntoLua, Lua, MetaMethod, Table, UserData, UserDataMethods, Value,
 };
 
 use crate::facts::{FactView, OriginKind, ProcKey};
-use crate::rules::schema::command_line;
+use crate::platform::thread_cpu_time;
+use crate::rules::schema::{Rule, command_line};
+use crate::rules::{FACT_BUDGET, holds};
+
+#[cfg(test)]
+thread_local! {
+    /// How much CPU computing a field burns on top of the real read, to test the fact budget.
+    pub(super) static FACT_DELAY: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    /// How long computing a field sleeps, standing in for a thread waiting for a core.
+    pub(super) static FACT_WAIT: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
 
 /// The userdata handed to a `judge`.
 pub(super) struct ProcView {
@@ -53,14 +69,28 @@ pub(super) struct Resolver<'a> {
     view: FactView<'a>,
     /// The environment variables the rule source allowed.
     env: &'a [String],
+    /// The rule being evaluated, for `holds`.
+    rule: &'a Rule,
+    /// The judge's deadline, read by the Luau interrupt.
+    deadline: Rc<Cell<Option<Duration>>>,
+    /// The time spent computing fields so far.
+    reading: Cell<Duration>,
     cache: RefCell<HashMap<(ProcKey, String), Value>>,
 }
 
 impl<'a> Resolver<'a> {
-    pub(super) fn new(view: FactView<'a>, env: &'a [String]) -> Self {
+    pub(super) fn new(
+        view: FactView<'a>,
+        env: &'a [String],
+        rule: &'a Rule,
+        deadline: Rc<Cell<Option<Duration>>>,
+    ) -> Self {
         Self {
             view,
             env,
+            rule,
+            deadline,
+            reading: Cell::default(),
             cache: RefCell::default(),
         }
     }
@@ -86,9 +116,25 @@ impl<'a> Resolver<'a> {
         if let Some(value) = self.cache.borrow().get(&cache_key) {
             return Ok(value.clone());
         }
+        let started = thread_cpu_time();
         let value = self.compute(lua, key, &resolver, &name)?;
+        self.charge(thread_cpu_time().saturating_sub(started))?;
         self.cache.borrow_mut().insert(cache_key, value.clone());
         Ok(value)
+    }
+
+    /// Moves `spent`, the time a field took, from the judge's deadline to the fact budget.
+    fn charge(&self, spent: Duration) -> mlua::Result<()> {
+        let reading = self.reading.get() + spent;
+        self.reading.set(reading);
+        if reading > FACT_BUDGET {
+            return Err(mlua::Error::runtime(format!(
+                "fact budget exceeded: reading facts used over {} ms of CPU",
+                FACT_BUDGET.as_millis()
+            )));
+        }
+        self.deadline.set(self.deadline.get().map(|at| at + spent));
+        Ok(())
     }
 
     fn compute(
@@ -98,6 +144,12 @@ impl<'a> Resolver<'a> {
         resolver: &Function,
         name: &str,
     ) -> mlua::Result<Value> {
+        #[cfg(test)]
+        {
+            let until = thread_cpu_time() + FACT_DELAY.get();
+            while thread_cpu_time() < until {}
+            std::thread::sleep(FACT_WAIT.get());
+        }
         let table = self.view.table();
         let Some(process) = table.get(key) else {
             return Ok(Value::Nil);
@@ -119,6 +171,7 @@ impl<'a> Resolver<'a> {
             "cpu" => facts().and_then(|f| f.cpu).into_lua(lua),
             "idle" => facts().map(|f| secs(f.idle)).into_lua(lua),
             "orphan" => (process.info.ppid == 1).into_lua(lua),
+            "holds" => facts().map(|f| holds(self.rule, &f)).into_lua(lua),
             "session_alive" => facts().and_then(|f| f.session_alive).into_lua(lua),
             "origin" => match facts() {
                 Some(f) => {

@@ -4,13 +4,14 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::Duration;
 
 use mlua::chunk::ChunkMode;
 use mlua::{Lua, LuaOptions, StdLib, Table, Value, VmState};
 use regex::Regex;
 
 use crate::facts::table::IDENTITY_ENV;
+use crate::platform::thread_cpu_time;
 use crate::rules::schema::{MIN_MATCH_CHARS, Matcher, Rule, Signal, When, parse_duration};
 
 /// Memory one rule source's Lua state may use, its rules and every `judge` call included.
@@ -40,7 +41,7 @@ pub(super) const DATA_GLOBAL: &str = "data";
 /// without one). `deadline` is checked by the interrupt: when it is set and has passed, the
 /// running Lua code fails.
 pub(super) fn new_state(
-    deadline: &Rc<Cell<Option<Instant>>>,
+    deadline: &Rc<Cell<Option<Duration>>>,
     data: Option<&serde_json::Value>,
 ) -> mlua::Result<Lua> {
     // Pure libraries only: no `os`, `debug`, `coroutine`, `buffer`.
@@ -59,7 +60,7 @@ pub(super) fn new_state(
     lua.sandbox(true)?;
     let deadline = Rc::clone(deadline);
     lua.set_interrupt(move |_| match deadline.get() {
-        Some(at) if Instant::now() >= at => Err(mlua::Error::runtime("time budget exceeded")),
+        Some(at) if thread_cpu_time() >= at => Err(mlua::Error::runtime("time budget exceeded")),
         _ => Ok(VmState::Continue),
     });
     lua.set_memory_limit(MEMORY_LIMIT)?;

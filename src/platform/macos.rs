@@ -105,6 +105,22 @@ pub fn cmdline(key: ProcKey, env_allow: &BTreeSet<String>) -> Option<Cmdline> {
     still_same(key).then_some(parsed).flatten()
 }
 
+/// The CPU time the calling thread has used (`CLOCK_THREAD_CPUTIME_ID`): it stands still while
+/// the thread waits for a core, so a loaded machine does not count against a budget measured
+/// with it. Zero if the clock cannot be read, which cannot happen for this clock id.
+pub fn thread_cpu_time() -> Duration {
+    // SAFETY: `timespec` is plain old data; all-zero is a valid value.
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: `now` is a writable `timespec`, the only out-parameter of `clock_gettime`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut now) };
+    if rc != 0 {
+        return Duration::ZERO;
+    }
+    let secs = u64::try_from(now.tv_sec).unwrap_or(0);
+    let nanos = u32::try_from(now.tv_nsec).unwrap_or(0);
+    Duration::new(secs, nanos)
+}
+
 /// The current working directory of `key` (`PROC_PIDVNODEPATHINFO`).
 pub fn cwd(key: ProcKey) -> Option<PathBuf> {
     // SAFETY: `proc_vnodepathinfo` is plain old data (integers and byte arrays); all-zero is a
