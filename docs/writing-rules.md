@@ -198,9 +198,10 @@ Durations are `"<n>s|m|h|d"` or combinations such as `"1h30m"`.
 
 The declarative part is a kill when `when` holds and `idle` is met. `judge` is then called for every
 process the matcher hits, whether or not that holds; a verb it returns replaces the declarative
-verdict, and `false` drops it. A judge has 10 ms and the file's Luau state 8 MiB; a judge that errors, runs over budget or
-returns garbage gives no verdict, and no verdict never kills. The sandbox has no `io`, `os`,
-`require` or `debug`.
+verdict, and `false` drops it. A judge's Lua code has 10 ms, its reads of facts (`cwd`, sockets,
+argv) 250 ms, and the file's Luau state 8 MiB; a judge that errors, runs over budget or returns
+garbage gives no verdict, and no verdict never kills. The sandbox has no `io`, `os`, `require` or
+`debug`.
 
 `p`, the process a judge sees (durations in seconds, sizes in bytes; a fact that cannot be read is
 `nil`, and so is a field not in this list, so arithmetic on a misspelt field errors):
@@ -214,6 +215,7 @@ returns garbage gives no verdict, and no verdict never kills. The sandbox has no
 | `rss`, `cpu`          | Resident memory; CPU over the last scan in percent of one core.                                               |
 | `idle`                | How long its whole subtree has been idle (see `idle` above), counted from when the daemon first saw it.       |
 | `orphan`              | Reparented to launchd.                                                                                        |
+| `holds`               | Whether this rule's `when` and `idle` hold for it: test it first to skip costly reads on a process that is no candidate. |
 | `session_alive`       | Whether its session leader still runs.                                                                        |
 | `origin`              | `{ kind = "agent" or "terminal", alive = true/false }`; both `nil` when the origin is unknown.                |
 | `env`                 | The variables named in the file's `env` (identity variables such as `CLAUDE_PID` are never visible).          |
